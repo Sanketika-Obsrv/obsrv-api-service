@@ -41,16 +41,16 @@ export class SchemaHandler {
     private updateDataTypes(schema: any, conflict: ConflictTypes): any {
         const { absolutePath, schema: { resolution } } = conflict;
         const type = resolution.value || _.first(conflict.schema.values);
-        const format = _.get(schema, `${absolutePath}.format`);
-        // The merged format can come from a record of the losing type; only a string's date format still applies.
-        const keepFormat = type === "string" && _.includes(["date", "date-time"], format);
+        // Keep a format only if every record of the winning type had it; the merged one can come from the losing type.
+        const winnerFormats = _.get(resolution, ["typeFormats", type], []);
+        const format = _.size(winnerFormats) === 1 ? _.head(winnerFormats) : undefined;
         return _.set(schema, `${absolutePath}`, {
             type,
             oneof: conflict.schema.values.map(key => {
                 const storeFormat = _.get(dataMappingPaths, key);
                 return { type: _.get(DataMappings, storeFormat) }
             }),
-            ...(keepFormat ? { format } : {}),
+            ...(format ? { format } : {}),
         });
     }
 

@@ -62,13 +62,6 @@ describe("GENERATE DATA SCHEMA API", () => {
         request: { data: records, config: { dataset: "test_dataset" } }
     });
 
-    const cases: Array<[string, Record<string, any>[]]> = [
-        ["a null/string tie with null first", [{ c: null }, { c: "a" }]],
-        ["a null/string tie with string first", [{ c: "a" }, { c: null }]],
-        ["a null majority", [{ c: null }, { c: null }, { c: "a" }]],
-        ["a string majority", [{ c: "a" }, { c: null }, { c: "b" }]]
-    ];
-
     it("should keep the date-time data type of a field that is null in some records", (done) => {
         chai
             .request(app)
@@ -87,7 +80,9 @@ describe("GENERATE DATA SCHEMA API", () => {
         ["an integer majority over a date-time string", [{ c: "2024-01-01T00:00:00Z" }, { c: 5 }, { c: 7 }], "integer", "integer"],
         ["an integer majority over a date string", [{ c: "2024-01-01" }, { c: 5 }, { c: 7 }], "integer", "integer"],
         ["a string majority over an epoch number", [{ c: 1700000000000 }, { c: "x" }, { c: "y" }], "string", "string"],
-        ["an integer majority over a string", [{ c: "x" }, { c: 1700000000000 }, { c: 1700000000001 }], "integer", "integer"]
+        ["an integer majority over a string", [{ c: "x" }, { c: 5 }, { c: 7 }], "integer", "integer"],
+        ["an epoch majority over a string", [{ c: "x" }, { c: 1700000000000 }, { c: 1700000000001 }], "integer", "epoch"],
+        ["mostly text with one date-time value", [{ c: "abc" }, { c: null }, { c: "xyz" }, { c: "2024-01-01T00:00:00Z" }], "string", "string"]
     ];
 
     conflictCases.forEach(([name, records, type, dataType]) => {
@@ -101,6 +96,42 @@ describe("GENERATE DATA SCHEMA API", () => {
                     const field = res.body.result.schema.properties.c;
                     field.type.should.be.eq(type);
                     field.data_type.should.be.eq(dataType);
+                    done();
+                });
+        });
+    });
+
+    it("should keep the epoch data type of a field that is null in some records", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ c: 1700000000000 }, { c: null }, { c: 1700000000001 }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.c;
+                field.type.should.be.eq("integer");
+                field.data_type.should.be.eq("epoch");
+                done();
+            });
+    });
+
+    const arrayItemCases: Array<[string, Record<string, any>[]]> = [
+        ["with a conflict across records", [{ a: [{ c: "x" }, { c: null }] }, { a: [{ c: "y" }] }]],
+        ["in a single record", [{ a: [{ c: "x" }, { c: null }] }]]
+    ];
+
+    arrayItemCases.forEach(([name, records]) => {
+        it(`should type a nullable field inside an array of objects ${name}`, (done) => {
+            chai
+                .request(app)
+                .post("/v2/datasets/dataschema")
+                .send(sampleWith(records))
+                .end((err, res) => {
+                    res.should.have.status(httpStatus.OK);
+                    const field = res.body.result.schema.properties.a.items.properties.c;
+                    field.type.should.be.eq("string");
+                    field.data_type.should.be.eq("string");
+                    (field.oneof || []).should.not.deep.include({});
                     done();
                 });
         });
@@ -131,6 +162,13 @@ describe("GENERATE DATA SCHEMA API", () => {
                 done();
             });
     });
+
+    const cases: Array<[string, Record<string, any>[]]> = [
+        ["a null/string tie with null first", [{ c: null }, { c: "a" }]],
+        ["a null/string tie with string first", [{ c: "a" }, { c: null }]],
+        ["a null majority", [{ c: null }, { c: null }, { c: "a" }]],
+        ["a string majority", [{ c: "a" }, { c: null }, { c: "b" }]]
+    ];
 
     cases.forEach(([name, records]) => {
         it(`should resolve a field to its non-null type for ${name}`, (done) => {

@@ -77,7 +77,7 @@ export class SchemaAnalyser {
                 type: constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE,
                 property: _.replace(Object.keys(occurance.path)[0], "$.", ""),
                 conflicts: occurance.dataType,
-                resolution: { "value": highestValueKey, "type": constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE },
+                resolution: { "value": highestValueKey, "type": constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE, "typeFormats": occurance.typeFormats },
                 values: _.without(_.keys(occurance.dataType), "null"),
                 severity: constants.SEVERITY["MUST-FIX"],
                 path: _.replace(Object.keys(occurance.absolutePath)[0], "$.", ""),
@@ -154,7 +154,8 @@ export class SchemaAnalyser {
     private getOccurance(arrayOfObjects: object[]): Occurance {
         const result = _(arrayOfObjects).flatMap(obj => _.toPairs(obj)).groupBy(([key]) => key)
             .mapValues(group => _.countBy(group, ([, value]) => value)).value();
-        return { property: result.property, dataType: result.dataType, isRequired: result.isRequired, path: result.path, absolutePath: result.absolutePath, format: result.formate };
+        const typeFormats = _.mapValues(_.groupBy(arrayOfObjects, "dataType"), (group) => _.uniq(_.map(group, "formate")));
+        return { property: result.property, dataType: result.dataType, isRequired: result.isRequired, path: result.path, absolutePath: result.absolutePath, format: result.formate, typeFormats };
     }
 
     /**
