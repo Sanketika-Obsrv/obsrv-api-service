@@ -149,6 +149,35 @@ describe("GENERATE DATA SCHEMA API", () => {
             });
     });
 
+    it("should keep the nested fields of an object that is null in some records", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ o: { x: 1, y: "a" } }, { o: null }, { o: { x: 2, y: "b" } }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.o;
+                field.type.should.be.eq("object");
+                field.properties.x.data_type.should.be.eq("integer");
+                field.properties.y.data_type.should.be.eq("string");
+                done();
+            });
+    });
+
+    it("should keep the items of an array that is null in some records", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ a: [1, 2] }, { a: null }, { a: [3] }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.a;
+                field.type.should.be.eq("array");
+                field.items.type.should.be.eq("integer");
+                done();
+            });
+    });
+
     it("should not keep array items on a field that resolves to an object", (done) => {
         chai
             .request(app)

@@ -44,7 +44,11 @@ export class SchemaHandler {
         // Keep a format only if every record of the winning type had it; the merged one can come from the losing type.
         const winnerFormats = _.get(resolution, ["typeFormats", type], []);
         const format = _.size(winnerFormats) === 1 ? _.head(winnerFormats) : undefined;
+        const existing = _.get(schema, absolutePath);
+        // Keep the nested shape only when it belongs to the winning type.
+        const shape = type === "object" ? _.pick(existing, ["properties", "required"]) : type === "array" ? _.pick(existing, ["items"]) : {};
         return _.set(schema, `${absolutePath}`, {
+            ...shape,
             type,
             oneof: conflict.schema.values.map(key => {
                 const storeFormat = _.get(dataMappingPaths, key);
