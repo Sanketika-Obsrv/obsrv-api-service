@@ -1,10 +1,13 @@
 import _ from "lodash";
-import { Op } from "sequelize";
 import { datasetService } from "./DatasetService";
 import { flattenEvent } from "../utils/flattenEvent";
 import { obsrvError } from "../types/ObsrvError";
-import { DatasetStatus } from "../types/DatasetModels";
+import { DatasetStatus, DatasetType } from "../types/DatasetModels";
 
+// An empty sample or a $schema placeholder (uploaded schema, no real data) is not a sample.
+const hasRealSample = (event: any): boolean => !_.isEmpty(event) && !_.has(event, "$schema");
+
+// What is joined and what is reported unavailable: docs/adr/0004-denorm-preview-for-pii.md
 class DenormPreviewService {
 
     getDenormPreviewEvent = async (datasetId: string, mode?: string): Promise<{ event: Record<string, any>; unavailable_denorm_fields: string[] }> => {
@@ -17,19 +20,26 @@ class DenormPreviewService {
             throw obsrvError(datasetId, "DATASET_NOT_FOUND", `Dataset with the given dataset_id:${datasetId} not found`, "NOT_FOUND", 404);
         }
 
-        const baseEvent = flattenEvent(_.get(dataset, "sample_data.mergedEvent") || {});
+        const ownSample = _.get(dataset, "sample_data.mergedEvent");
+        const baseEvent = hasRealSample(ownSample) ? flattenEvent(ownSample) : {};
         const denormFields: Array<Record<string, any>> = _.get(dataset, "denorm_config.denorm_fields") || [];
 
         if (_.isEmpty(denormFields)) {
             return { event: baseEvent, unavailable_denorm_fields: [] };
         }
 
-        const masterIds = _.uniq(_.map(denormFields, (field) => _.get(field, "dataset_id")));
         const masters = await datasetService.findDatasets(
-            { dataset_id: { [Op.in]: masterIds }, type: "master", status: DatasetStatus.Live },
-            ["dataset_id", "sample_data"]
+            { type: DatasetType.master, status: DatasetStatus.Live },
+            ["dataset_id", "sample_data", "dataset_config"]
         );
-        const mastersById = _.keyBy(masters, "dataset_id");
+        const findMaster = (field: Record<string, any>) => {
+            const masterId = _.get(field, "dataset_id");
+            if (masterId) {
+                return _.find(masters, (master) => _.get(master, "dataset_id") === masterId);
+            }
+            const redisDb = _.get(field, "redis_db");
+            return _.isNil(redisDb) ? undefined : _.find(masters, (master) => _.get(master, "dataset_config.cache_config.redis_db") === redisDb);
+        };
 
         const mergedEvent: Record<string, any> = { ...baseEvent };
         const unavailableDenormFields: string[] = [];
@@ -38,10 +48,8 @@ class DenormPreviewService {
             if (!outField) {
                 continue;
             }
-            const master = mastersById[_.get(field, "dataset_id")];
-            const masterEvent = _.get(master, "sample_data.mergedEvent");
-            // Missing, not live, or no real sample (empty or a $schema placeholder): report it so the console can say what PII detection didn't cover.
-            if (_.isEmpty(masterEvent) || _.has(masterEvent, "$schema")) {
+            const masterEvent = _.get(findMaster(field), "sample_data.mergedEvent");
+            if (!hasRealSample(masterEvent)) {
                 unavailableDenormFields.push(outField);
                 continue;
             }

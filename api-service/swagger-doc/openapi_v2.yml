@@ -1108,6 +1108,117 @@ paths:
                   message: >-
                     Dataset with the given dataset_id:new_telemetry_record.1 not
                     found
+  /v2/datasets/denorm-preview/{dataset_id}:
+    get:
+      tags:
+        - Dataset API's
+      summary: Denorm preview event
+      description: >-
+        Returns the dataset's sample event flattened to dotted keys, with each
+        live master dataset's sample data joined under its denorm_out_field.
+        Used by the console to run PII detection on denormalized fields. Masters
+        that are missing, not live, or have no real sample data (empty or a
+        $schema placeholder) are not joined and are listed in
+        unavailable_denorm_fields. A $schema placeholder as the dataset's own
+        sample contributes no keys. This is a sample-data view, not a guarantee
+        of what the pipeline will join.
+      parameters:
+        - name: dataset_id
+          in: path
+          required: true
+          schema:
+            type: string
+          example: class-attendance
+        - name: mode
+          in: query
+          required: false
+          description: >-
+            Use edit to read the draft dataset. Omit to read the live dataset.
+            Any other value, or a repeated mode parameter, returns 400.
+          schema:
+            type: string
+            enum:
+              - edit
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    type: object
+                    properties:
+                      event:
+                        type: object
+                        additionalProperties: true
+                        description: Flattened sample event, with joined master fields under denorm_out_field.
+                      unavailable_denorm_fields:
+                        type: array
+                        items:
+                          type: string
+                        description: denorm_out_field values whose master could not be joined.
+              examples:
+                example-0:
+                  summary: 'Success: One master joined, one unavailable'
+                  value:
+                    id: api.datasets.denorm-preview
+                    ver: v2
+                    ts: '2026-11-27T09:39:13+00:00'
+                    params:
+                      status: SUCCESS
+                      resmsgid: d18f04ab-c76f-4018-b884-139512f7f91b
+                    responseCode: OK
+                    result:
+                      event:
+                        student_id: STU-000002
+                        student.grade: 7
+                        student.gender: M
+                      unavailable_denorm_fields:
+                        - teacher
+        '400':
+          description: Invalid mode
+          content:
+            application/json:
+              schema:
+                type: object
+              examples:
+                example-0:
+                  summary: 'Failure: Unknown or repeated mode'
+                  value:
+                    id: api.datasets.denorm-preview
+                    ver: v2
+                    ts: '2026-11-27T09:39:13+00:00'
+                    params:
+                      status: FAILED
+                      resmsgid: 0b1d5c3e-6a42-4f1e-9d0a-2c7e8f5a1b34
+                    responseCode: BAD_REQUEST
+                    result: {}
+                    error:
+                      code: DENORM_PREVIEW_INVALID_MODE
+                      message: The specified mode is invalid
+        '404':
+          description: Dataset not found
+          content:
+            application/json:
+              schema:
+                type: object
+              examples:
+                example-0:
+                  summary: 'Failure: Dataset does not exist'
+                  value:
+                    id: api.datasets.denorm-preview
+                    ver: v2
+                    ts: '2026-11-27T09:39:13+00:00'
+                    params:
+                      status: FAILED
+                      resmsgid: 6f2e9a71-3c5d-4b8e-a1f0-7d4c2b9e8a56
+                    responseCode: NOT_FOUND
+                    result: {}
+                    error:
+                      code: DATASET_NOT_FOUND
+                      message: Dataset with the given dataset_id:class-attendance not found
   /v2/datasets/list:
     post:
       tags:

@@ -209,6 +209,73 @@ describe("DENORM PREVIEW API", () => {
             });
     });
 
+    it("Success: A $schema placeholder as the dataset's own sample adds no schema keys, and live masters are still joined", (done) => {
+        chai.spy.on(DatasetDraft, "findOne", () => {
+            return Promise.resolve({
+                sample_data: { mergedEvent: { $schema: "https://json-schema.org/draft/2020-12/schema", properties: { name: { type: "string" } } } },
+                denorm_config: { denorm_fields: [{ denorm_key: "customer_id", denorm_out_field: "customer_details", dataset_id: "customers" }] }
+            })
+        })
+        chai.spy.on(Dataset, "findAll", () => {
+            return Promise.resolve([{ dataset_id: "customers", sample_data: { mergedEvent: { email: "a@b.com" } } }])
+        })
+        chai
+            .request(app)
+            .get("/v2/datasets/denorm-preview/telemetry?mode=edit")
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                res.body.result.should.be.deep.eq({ event: { "customer_details.email": "a@b.com" }, unavailable_denorm_fields: [] })
+                done();
+            });
+    });
+
+    it("Success: A $schema placeholder as the dataset's own sample with no denorm returns an empty event", (done) => {
+        chai.spy.on(DatasetDraft, "findOne", () => {
+            return Promise.resolve({
+                sample_data: { mergedEvent: { $schema: "https://json-schema.org/draft/2020-12/schema", properties: { name: { type: "string" } } } },
+                denorm_config: { denorm_fields: [] }
+            })
+        })
+        chai
+            .request(app)
+            .get("/v2/datasets/denorm-preview/telemetry?mode=edit")
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                res.body.result.should.be.deep.eq({ event: {}, unavailable_denorm_fields: [] })
+                done();
+            });
+    });
+
+    it("Success: Resolves a denorm field that names its master by redis_db only", (done) => {
+        chai.spy.on(DatasetDraft, "findOne", () => {
+            return Promise.resolve({
+                sample_data: { mergedEvent: { customer_id: "CUST001", vendor_id: "V1" } },
+                denorm_config: {
+                    denorm_fields: [
+                        { denorm_key: "customer_id", denorm_out_field: "customer_details", redis_db: 5 },
+                        { denorm_key: "vendor_id", denorm_out_field: "vendor_details", redis_db: 9 }
+                    ]
+                }
+            })
+        })
+        chai.spy.on(Dataset, "findAll", () => {
+            return Promise.resolve([
+                { dataset_id: "customers", dataset_config: { cache_config: { redis_db: 5 } }, sample_data: { mergedEvent: { email: "a@b.com" } } }
+            ])
+        })
+        chai
+            .request(app)
+            .get("/v2/datasets/denorm-preview/telemetry?mode=edit")
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                res.body.result.should.be.deep.eq({
+                    event: { customer_id: "CUST001", vendor_id: "V1", "customer_details.email": "a@b.com" },
+                    unavailable_denorm_fields: ["vendor_details"]
+                })
+                done();
+            });
+    });
+
     it("Failure: Returns 400 for an unknown mode", (done) => {
         chai
             .request(app)
