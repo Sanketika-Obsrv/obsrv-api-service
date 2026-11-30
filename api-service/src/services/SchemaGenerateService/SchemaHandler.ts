@@ -40,15 +40,20 @@ export class SchemaHandler {
 
     private updateDataTypes(schema: any, conflict: ConflictTypes): any {
         const { absolutePath, schema: { resolution } } = conflict;
+        const type = resolution.value || _.first(conflict.schema.values);
+        // Per-type format rule: docs/adr/0005-null-fields-in-schema-generation.md
+        const winnerFormats = _.get(resolution, ["typeFormats", type], []);
+        const format = _.size(winnerFormats) === 1 ? _.head(winnerFormats) : undefined;
+        const existing = _.get(schema, absolutePath);
+        const shape = type === "object" ? _.pick(existing, ["properties", "required"]) : type === "array" ? _.pick(existing, ["items"]) : {};
         return _.set(schema, `${absolutePath}`, {
-            ...schema[absolutePath],
-            ...{
-                type: resolution.value || _.first(conflict.schema.values),
-                oneof: conflict.schema.values.map(key => {
-                    const storeFormat = _.get(dataMappingPaths, key);
-                    return { type: _.get(DataMappings, storeFormat) }
-                }),
-            }
+            ...shape,
+            type,
+            oneof: conflict.schema.values.map(key => {
+                const storeFormat = _.get(dataMappingPaths, key);
+                return { type: _.get(DataMappings, storeFormat) }
+            }),
+            ...(format ? { format } : {}),
         });
     }
 
@@ -84,6 +89,8 @@ export class SchemaHandler {
         const types = _.get(fieldData, type);
         types && types.map((item: any) => {
             const storeFormat = _.get(dataMappingPaths, item.type);
+            // oneof types such as double have no dataMappingPaths entry
+            if (!storeFormat) return;
             arrivalSuggestions.push({ type: _.first(storeFormat.split(".")) });
         })
         if (arrivalSuggestions.length > 0)
@@ -96,6 +103,8 @@ export class SchemaHandler {
         const propType = _.get(fieldData, "type")
         if(types){
             const storeFormat = _.get(dataMappingPaths, propType);
+            // propType can be "null" (e.g. NULL_FIELD resolution) which has no store format mapping
+            if (!storeFormat) return;
             _.set(schema, `${property}.arrival_format`, _.first(storeFormat.split(".")));
             _.set(schema, `${property}.data_type`, _.get(DataMappings, storeFormat));
         }
@@ -129,15 +138,19 @@ export class SchemaHandler {
         }
     }
 
-    private checkForInvalidArray(value: any) {
-        if (_.has(value, "items") && _.has(value, "properties"))
-            _.unset(value, "properties");
+    // Drops a shape left by the losing type: docs/adr/0005-null-fields-in-schema-generation.md
+    private removeStaleShape(value: any) {
+        const type = _.get(value, "type");
+        if (!_.isString(type)) return;
+        if (type !== "object" && !(type === "array" && !_.has(value, "items"))) _.unset(value, "properties");
+        if (type !== "array") _.unset(value, "items");
     }
 
     private updateMappings(schema: Map<string, any>) {
         const recursive = (data: any) => {
             _.map(data, (value) => {
                 if (_.isPlainObject(value)) {
+                    this.removeStaleShape(value);
                     if ((_.has(value, "properties"))) {
                         recursive(value["properties"]);
                     }
@@ -145,8 +158,6 @@ export class SchemaHandler {
                         if (_.has(value, "items") && _.has(value["items"], "properties")) {
                             recursive(value["items"]["properties"]);
                         }
-                        if (_.has(value, "items") && _.has(value, "properties"))
-                            this.checkForInvalidArray(value);
                         this.updateStoreType(value, _.get(value, "type"));
                     } else {
                         if (_.get(value, "type") === "string" && ["date-time", "date"].includes(_.get(value, "format"))) {

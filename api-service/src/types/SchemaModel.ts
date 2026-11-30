@@ -93,6 +93,7 @@ export interface Occurance {
     path: { [key: string]: number };
     absolutePath: { [key: string]: number };
     format: { [key: string]: number };
+    typeFormats: { [type: string]: (string | undefined)[] };
 }
 
 export interface UniqueValues {

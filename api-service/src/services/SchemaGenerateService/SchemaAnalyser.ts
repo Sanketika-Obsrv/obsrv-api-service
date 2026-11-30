@@ -68,13 +68,17 @@ export class SchemaAnalyser {
         }
         const minimumOccurance = 1
         if (_.size(occurance.dataType) > minimumOccurance) {
-            const isUnresolvable: boolean = _.uniq(_.values(occurance.dataType)).length === 1;
-            const highestValueKey = !isUnresolvable ? Object.keys(occurance.dataType).reduce((a, b) => occurance.dataType[a] > occurance.dataType[b] ? a : b) : undefined
+            // null marks nullability, not a type: docs/adr/0005-null-fields-in-schema-generation.md
+            const typeCounts = _.omit(occurance.dataType, "null");
+            const typeNames = _.keys(typeCounts);
+            const isUnresolvable: boolean = typeNames.length > 1 && _.uniq(_.values(typeCounts)).length === 1;
+            const highestValueKey = !isUnresolvable ? typeNames.reduce((a, b) => typeCounts[a] > typeCounts[b] ? a : b) : undefined
             return {
                 type: constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE,
                 property: _.replace(Object.keys(occurance.path)[0], "$.", ""),
                 conflicts: occurance.dataType,
-                resolution: { "value": highestValueKey, "type": constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE },
+                resolution: { "value": highestValueKey, "type": constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE, "typeFormats": occurance.typeFormats },
+                // Kept out of oneof on purpose: docs/adr/0005-null-fields-in-schema-generation.md
                 values: _.without(_.keys(occurance.dataType), "null"),
                 severity: constants.SEVERITY["MUST-FIX"],
                 path: _.replace(Object.keys(occurance.absolutePath)[0], "$.", ""),
@@ -151,7 +155,8 @@ export class SchemaAnalyser {
     private getOccurance(arrayOfObjects: object[]): Occurance {
         const result = _(arrayOfObjects).flatMap(obj => _.toPairs(obj)).groupBy(([key]) => key)
             .mapValues(group => _.countBy(group, ([, value]) => value)).value();
-        return { property: result.property, dataType: result.dataType, isRequired: result.isRequired, path: result.path, absolutePath: result.absolutePath, format: result.formate };
+        const typeFormats = _.mapValues(_.groupBy(arrayOfObjects, "dataType"), (group) => _.uniq(_.map(group, "formate")));
+        return { property: result.property, dataType: result.dataType, isRequired: result.isRequired, path: result.path, absolutePath: result.absolutePath, format: result.formate, typeFormats };
     }
 
     /**
