@@ -160,14 +160,22 @@ class DatasetService {
             include: [
                 {
                     model: Datasource,
-                    attributes: ["datasource", "datasource_ref"],
+                    attributes: ["datasource", "datasource_ref", "updated_date"],
                     where: { is_primary: true, type: "druid" },
                     required: false
                 },
             ], raw: true, where: filters, attributes, order: [["updated_date", "DESC"]]
+        }) as unknown as Record<string, any>[];
+        // The join returns one row per primary Druid datasource. When a dataset has two, keep the most
+        // recently updated one (ties broken by datasource_ref) so the same datasource is shown on every call.
+        const preferred = _.orderBy(datasets,
+            [(row) => new Date(_.get(row, "datasources.updated_date") || 0).getTime(), (row) => _.get(row, "datasources.datasource_ref")],
+            ["desc", "asc"]);
+        const datasourceByDataset = _.keyBy(_.uniqBy(preferred, "dataset_id"), "dataset_id");
+        return _.map(_.uniqBy(datasets, "dataset_id"), (row) => {
+            const dataset = _.omit(datasourceByDataset[row.dataset_id], "datasources.updated_date");
+            return { ...dataset, alias: _.get(dataset, "datasources.datasource"), datasource_ref: _.get(dataset, "datasources.datasource_ref") };
         });
-        const updatedDatasets = _.map(datasets, (dataset) => ({ ...dataset, alias: _.get(dataset, "datasources.datasource"), datasource_ref: _.get(dataset, "datasources.datasource_ref") }))
-        return updatedDatasets;
     }
 
     updateDraftDataset = async (draftDataset: Record<string, any>): Promise<Record<string, any>> => {
@@ -397,8 +405,11 @@ class DatasetService {
             await DatasetDraft.update(draftDataset, { where: { id: draftDataset.id }, transaction })
             let datasource_ref: any
             if (indexingConfig.olap_store_enabled) {
-                const existingDatasource = await Datasource.findAll({ where: { dataset_id: draftDataset.dataset_id }, raw: true }) as unknown as Record<string, any>
-                const getDatasetDatasource = _.find(existingDatasource, datasource => !_.get(datasource, "metadata.aggregated") && _.get(datasource, "metadata.granularity") === "day")
+                // Only Druid records; otherwise the lakehouse record can be picked and turned into a second primary Druid datasource.
+                const existingDatasource = await Datasource.findAll({ where: { dataset_id: draftDataset.dataset_id, type: "druid" }, raw: true }) as unknown as Record<string, any>
+                // Reuse the current primary first, so datasets migrated from older versions don't get a new primary next to the old one.
+                const getDatasetDatasource = _.find(existingDatasource, datasource => datasource.is_primary === true)
+                    || _.find(existingDatasource, datasource => !_.get(datasource, "metadata.aggregated") && _.get(datasource, "metadata.granularity") === "day")
                 if (!_.isEmpty(getDatasetDatasource)) {
                     datasource_ref = await this.updateDruidDataSource(draftDataset, transaction, getDatasetDatasource);
                 }
