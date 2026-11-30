@@ -21,9 +21,13 @@ class DenormPreviewService {
         }
 
         const ownSample = _.get(dataset, "sample_data.mergedEvent");
-        const baseEvent = hasRealSample(ownSample) ? flattenEvent(ownSample) : {};
         const denormFields: Array<Record<string, any>> = _.get(dataset, "denorm_config.denorm_fields") || [];
 
+        if (!hasRealSample(ownSample)) {
+            return { event: {}, unavailable_denorm_fields: _.uniq(_.compact(_.map(denormFields, "denorm_out_field"))) };
+        }
+
+        const baseEvent = flattenEvent(ownSample);
         if (_.isEmpty(denormFields)) {
             return { event: baseEvent, unavailable_denorm_fields: [] };
         }

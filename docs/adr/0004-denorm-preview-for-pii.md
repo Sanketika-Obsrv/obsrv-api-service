@@ -17,7 +17,7 @@ The console suggests PII fields by running detection on the dataset's sample eve
 - Masters are always read from the live `datasets` table with `status: Live` and `type: master`, in both modes. That is the set the pipeline can join: publishing checks that every denorm master exists and is Live (`DatasetStatusTransition`), so a draft-only, retired or missing master is not joined.
 - A denorm field names its master by `dataset_id`, or, in older imported configs, only by `redis_db`. Both are resolved the same way `validateDenorms` in `DatasetImportHelper` does: match on `dataset_id`, otherwise on `dataset_config.cache_config.redis_db`.
 - An out-field is listed in `unavailable_denorm_fields` when its master is missing, not live, or has no real sample: an empty `mergedEvent` or a `$schema` placeholder left by a schema upload. The console names these out-fields so the user knows PII detection did not cover them, instead of silently showing fewer suggestions.
-- A `$schema` placeholder as the dataset's own sample contributes no keys, so schema keywords (`$schema`, `properties.name.type`) never reach PII detection. Masters with real samples are still joined: their fields are real data and can be checked even when the dataset has none yet.
+- If the dataset's own sample is not real (empty or a `$schema` placeholder), the response is an empty `event` with every out-field in `unavailable_denorm_fields`. Schema keywords (`$schema`, `properties.name.type`) never reach PII detection, and the console says which joined fields were not checked instead of showing suggestions for a dataset that has no data yet.
 
 ## Consequences
 

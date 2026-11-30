@@ -643,8 +643,9 @@ paths:
         Used by the console to run PII detection on denormalized fields. Masters
         that are missing, not live, or have no real sample data (empty or a
         $schema placeholder) are not joined and are listed in
-        unavailable_denorm_fields. A $schema placeholder as the dataset's own
-        sample contributes no keys. This is a sample-data view, not a guarantee
+        unavailable_denorm_fields. If the dataset's own sample is empty or a
+        $schema placeholder, event is empty and every denorm_out_field is listed
+        in unavailable_denorm_fields. This is a sample-data view, not a guarantee
         of what the pipeline will join.
       parameters:
         - name: dataset_id

@@ -209,7 +209,7 @@ describe("DENORM PREVIEW API", () => {
             });
     });
 
-    it("Success: A $schema placeholder as the dataset's own sample adds no schema keys, and live masters are still joined", (done) => {
+    it("Success: A $schema placeholder as the dataset's own sample returns no keys and reports every out-field as unavailable", (done) => {
         chai.spy.on(DatasetDraft, "findOne", () => {
             return Promise.resolve({
                 sample_data: { mergedEvent: { $schema: "https://json-schema.org/draft/2020-12/schema", properties: { name: { type: "string" } } } },
@@ -224,7 +224,7 @@ describe("DENORM PREVIEW API", () => {
             .get("/v2/datasets/denorm-preview/telemetry?mode=edit")
             .end((err, res) => {
                 res.should.have.status(httpStatus.OK);
-                res.body.result.should.be.deep.eq({ event: { "customer_details.email": "a@b.com" }, unavailable_denorm_fields: [] })
+                res.body.result.should.be.deep.eq({ event: {}, unavailable_denorm_fields: ["customer_details"] })
                 done();
             });
     });
