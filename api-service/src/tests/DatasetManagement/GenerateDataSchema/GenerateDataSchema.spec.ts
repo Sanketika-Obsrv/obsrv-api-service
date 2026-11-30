@@ -178,6 +178,71 @@ describe("GENERATE DATA SCHEMA API", () => {
             });
     });
 
+    const nullParentCases: Array<[string, Record<string, any>[]]> = [
+        ["a nested object", [{ o: { p: { q: 1 } } }, { o: null }, { o: { p: { q: 2 } } }]],
+        ["a nested array of objects", [{ o: { a: [{ x: 1 }] } }, { o: null }, { o: { a: null } }, { o: { a: [{ x: null }] } }]]
+    ];
+
+    nullParentCases.forEach(([name, records]) => {
+        it(`should not fail when a record has null where others have ${name}`, (done) => {
+            chai
+                .request(app)
+                .post("/v2/datasets/dataschema")
+                .send(sampleWith(records))
+                .end((err, res) => {
+                    res.should.have.status(httpStatus.OK);
+                    res.body.result.schema.properties.o.type.should.be.eq("object");
+                    done();
+                });
+        });
+    });
+
+    it("should not keep object properties on a field that resolves to a string", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ o: "a" }, { o: "b" }, { o: { x: 1 } }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.o;
+                field.type.should.be.eq("string");
+                field.should.not.have.property("properties");
+                done();
+            });
+    });
+
+    it("should not keep array items left by a child path on a field that resolves to an object", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ a: [{ z: 1 }, { z: null }] }, { a: { x: 1 } }, { a: { x: 2 } }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.a;
+                field.type.should.be.eq("object");
+                field.should.not.have.property("items");
+                done();
+            });
+    });
+
+    it("should type a nullable field inside an array of objects in batch mode", (done) => {
+        const body = {
+            ...sampleWith([{ events: [{ a: [{ c: "x" }, { c: null }] }] }, { events: [{ a: [{ c: "y" }] }] }]),
+        };
+        body.request.config = { dataset: "test_dataset", isBatch: true, extractionKey: "events" } as any;
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(body)
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.a.items.properties.c;
+                field.type.should.be.eq("string");
+                field.data_type.should.be.eq("string");
+                done();
+            });
+    });
+
     it("should not keep array items on a field that resolves to an object", (done) => {
         chai
             .request(app)

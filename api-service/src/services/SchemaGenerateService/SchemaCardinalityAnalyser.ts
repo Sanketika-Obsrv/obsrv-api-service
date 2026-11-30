@@ -34,7 +34,8 @@ export class SchemaCardinalityAnalyser {
     }
 
     private identifyCardinalColumns(data: Record<string, any>, schema: any, currentPath: string) {
-        if (!_.isUndefined(data) && !_.isUndefined(schema)) {
+        // A record can hold null where others hold an object.
+        if (_.isPlainObject(data) && !_.isUndefined(schema)) {
             for (const key of Object.keys(schema)) {
                 const fieldSchema = schema[key]
                 const path = generateSchemaPath(currentPath, key)

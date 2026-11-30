@@ -90,7 +90,7 @@ export class SchemaHandler {
         const types = _.get(fieldData, type);
         types && types.map((item: any) => {
             const storeFormat = _.get(dataMappingPaths, item.type);
-            // Some oneof types (e.g. float, double) have no store format mapping
+            // oneof types such as double have no dataMappingPaths entry
             if (!storeFormat) return;
             arrivalSuggestions.push({ type: _.first(storeFormat.split(".")) });
         })
@@ -139,15 +139,19 @@ export class SchemaHandler {
         }
     }
 
-    private checkForInvalidArray(value: any) {
-        if (_.has(value, "items") && _.has(value, "properties"))
-            _.unset(value, "properties");
+    // Conflicts are resolved per path, so a child path of the losing type can leave a shape that doesn't fit the resolved type.
+    private removeStaleShape(value: any) {
+        const type = _.get(value, "type");
+        if (!_.isString(type)) return;
+        if (type !== "object" && !(type === "array" && !_.has(value, "items"))) _.unset(value, "properties");
+        if (type !== "array") _.unset(value, "items");
     }
 
     private updateMappings(schema: Map<string, any>) {
         const recursive = (data: any) => {
             _.map(data, (value) => {
                 if (_.isPlainObject(value)) {
+                    this.removeStaleShape(value);
                     if ((_.has(value, "properties"))) {
                         recursive(value["properties"]);
                     }
@@ -155,8 +159,6 @@ export class SchemaHandler {
                         if (_.has(value, "items") && _.has(value["items"], "properties")) {
                             recursive(value["items"]["properties"]);
                         }
-                        if (_.has(value, "items") && _.has(value, "properties"))
-                            this.checkForInvalidArray(value);
                         this.updateStoreType(value, _.get(value, "type"));
                     } else {
                         if (_.get(value, "type") === "string" && ["date-time", "date"].includes(_.get(value, "format"))) {
