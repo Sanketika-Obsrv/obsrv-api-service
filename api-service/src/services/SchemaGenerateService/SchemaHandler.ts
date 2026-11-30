@@ -41,11 +41,10 @@ export class SchemaHandler {
     private updateDataTypes(schema: any, conflict: ConflictTypes): any {
         const { absolutePath, schema: { resolution } } = conflict;
         const type = resolution.value || _.first(conflict.schema.values);
-        // Keep a format only if every record of the winning type had it; the merged one can come from the losing type.
+        // Per-type format rule: docs/adr/0005-null-fields-in-schema-generation.md
         const winnerFormats = _.get(resolution, ["typeFormats", type], []);
         const format = _.size(winnerFormats) === 1 ? _.head(winnerFormats) : undefined;
         const existing = _.get(schema, absolutePath);
-        // Keep the nested shape only when it belongs to the winning type.
         const shape = type === "object" ? _.pick(existing, ["properties", "required"]) : type === "array" ? _.pick(existing, ["items"]) : {};
         return _.set(schema, `${absolutePath}`, {
             ...shape,
@@ -139,7 +138,7 @@ export class SchemaHandler {
         }
     }
 
-    // Conflicts are resolved per path, so a child path of the losing type can leave a shape that doesn't fit the resolved type.
+    // Drops a shape left by the losing type: docs/adr/0005-null-fields-in-schema-generation.md
     private removeStaleShape(value: any) {
         const type = _.get(value, "type");
         if (!_.isString(type)) return;

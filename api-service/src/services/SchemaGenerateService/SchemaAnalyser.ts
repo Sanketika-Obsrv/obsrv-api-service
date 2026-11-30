@@ -68,7 +68,7 @@ export class SchemaAnalyser {
         }
         const minimumOccurance = 1
         if (_.size(occurance.dataType) > minimumOccurance) {
-            // "null" marks nullability, not a type to resolve to.
+            // null marks nullability, not a type: docs/adr/0005-null-fields-in-schema-generation.md
             const typeCounts = _.omit(occurance.dataType, "null");
             const typeNames = _.keys(typeCounts);
             const isUnresolvable: boolean = typeNames.length > 1 && _.uniq(_.values(typeCounts)).length === 1;
@@ -78,6 +78,7 @@ export class SchemaAnalyser {
                 property: _.replace(Object.keys(occurance.path)[0], "$.", ""),
                 conflicts: occurance.dataType,
                 resolution: { "value": highestValueKey, "type": constants.SCHEMA_RESOLUTION_TYPE.DATA_TYPE, "typeFormats": occurance.typeFormats },
+                // Kept out of oneof on purpose: docs/adr/0005-null-fields-in-schema-generation.md
                 values: _.without(_.keys(occurance.dataType), "null"),
                 severity: constants.SEVERITY["MUST-FIX"],
                 path: _.replace(Object.keys(occurance.absolutePath)[0], "$.", ""),
