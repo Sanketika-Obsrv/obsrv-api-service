@@ -159,8 +159,8 @@ describe("DATASET LIST API", () => {
         const live = TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA
         chai.spy.on(Dataset, "findAll", () => {
             return Promise.resolve([
-                { ...live, "datasources.datasource": "sb-telemetry_druid", "datasources.datasource_ref": "sb-telemetry_events" },
-                { ...live, "datasources.datasource": "sb-telemetry.1_day", "datasources.datasource_ref": "sb-telemetry.1_day" }
+                { ...live, "datasources.datasource": "sb-telemetry.1_day", "datasources.datasource_ref": "sb-telemetry.1_day", "datasources.updated_date": "2024-01-01T00:00:00.000Z" },
+                { ...live, "datasources.datasource": "sb-telemetry_druid", "datasources.datasource_ref": "sb-telemetry_events", "datasources.updated_date": "2024-06-01T00:00:00.000Z" }
             ])
         })
         chai.spy.on(DatasetDraft, "findAll", () => {
@@ -175,6 +175,7 @@ describe("DATASET LIST API", () => {
                 res.body.params.status.should.be.eq("SUCCESS")
                 res.body.result.count.should.be.eq(1)
                 res.body.result.data[0].dataset_id.should.be.eq(live.dataset_id)
+                res.body.result.data[0].datasource_ref.should.be.eq("sb-telemetry_events")
                 done();
             });
     });

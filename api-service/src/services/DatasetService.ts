@@ -160,15 +160,22 @@ class DatasetService {
             include: [
                 {
                     model: Datasource,
-                    attributes: ["datasource", "datasource_ref"],
+                    attributes: ["datasource", "datasource_ref", "updated_date"],
                     where: { is_primary: true, type: "druid" },
                     required: false
                 },
             ], raw: true, where: filters, attributes, order: [["updated_date", "DESC"]]
+        }) as unknown as Record<string, any>[];
+        // The join returns one row per primary Druid datasource. When a dataset has two, keep the most
+        // recently updated one (ties broken by datasource_ref) so the same datasource is shown on every call.
+        const preferred = _.orderBy(datasets,
+            [(row) => new Date(_.get(row, "datasources.updated_date") || 0).getTime(), (row) => _.get(row, "datasources.datasource_ref")],
+            ["desc", "asc"]);
+        const datasourceByDataset = _.keyBy(_.uniqBy(preferred, "dataset_id"), "dataset_id");
+        return _.map(_.uniqBy(datasets, "dataset_id"), (row) => {
+            const dataset = _.omit(datasourceByDataset[row.dataset_id], "datasources.updated_date");
+            return { ...dataset, alias: _.get(dataset, "datasources.datasource"), datasource_ref: _.get(dataset, "datasources.datasource_ref") };
         });
-        const updatedDatasets = _.map(datasets, (dataset) => ({ ...dataset, alias: _.get(dataset, "datasources.datasource"), datasource_ref: _.get(dataset, "datasources.datasource_ref") }))
-        // The join returns one row per primary Druid datasource; list each dataset once.
-        return _.uniqBy(updatedDatasets, "dataset_id");
     }
 
     updateDraftDataset = async (draftDataset: Record<string, any>): Promise<Record<string, any>> => {
