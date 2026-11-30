@@ -49,6 +49,7 @@ const schemaGenerate = (sample: Map<string, any>[], config: Record<string, any>)
         // eslint-disable-next-line
         let { schema, removedKeys } = isBatch ? schemaInference.inferBatchSchema(<Map<string, any>[]>sample, extractionKey) : schemaInference.inferSchema(sample);
         schema = schemaArrayValidator.validate(schema)
+        schema = _.map(schema, normaliseNullableTypes)
         const schemaCardinalityAnalyser = new SchemaCardinalityAnalyser(sample, schema)
         rollupInfo = schemaCardinalityAnalyser.analyse()
         const result = process(schema, dataset)
@@ -93,6 +94,18 @@ const removeNonIndexColumns = (schema: any) => {
         _.unset(schema, "required");
     }
     return schema
+}
+
+// Inference gives nullable fields inside arrays of objects a type list like ["string", "null"]; null only marks nullability.
+const normaliseNullableTypes = (node: any): any => {
+    if (_.isArray(node)) return node.map(normaliseNullableTypes);
+    if (!_.isPlainObject(node)) return node;
+    const result = _.mapValues(node, normaliseNullableTypes);
+    if (_.isArray(node.type)) {
+        const types = _.without(node.type, "null");
+        result.type = types.length === 0 ? "null" : types.length === 1 ? types[0] : types;
+    }
+    return result;
 }
 
 const removeFormats = (schema: any) => {
