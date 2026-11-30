@@ -83,6 +83,55 @@ describe("GENERATE DATA SCHEMA API", () => {
             });
     });
 
+    const conflictCases: Array<[string, Record<string, any>[], string, string]> = [
+        ["an integer majority over a date-time string", [{ c: "2024-01-01T00:00:00Z" }, { c: 5 }, { c: 7 }], "integer", "integer"],
+        ["an integer majority over a date string", [{ c: "2024-01-01" }, { c: 5 }, { c: 7 }], "integer", "integer"],
+        ["a string majority over an epoch number", [{ c: 1700000000000 }, { c: "x" }, { c: "y" }], "string", "string"],
+        ["an integer majority over a string", [{ c: "x" }, { c: 1700000000000 }, { c: 1700000000001 }], "integer", "integer"]
+    ];
+
+    conflictCases.forEach(([name, records, type, dataType]) => {
+        it(`should not take the losing type's format for ${name}`, (done) => {
+            chai
+                .request(app)
+                .post("/v2/datasets/dataschema")
+                .send(sampleWith(records))
+                .end((err, res) => {
+                    res.should.have.status(httpStatus.OK);
+                    const field = res.body.result.schema.properties.c;
+                    field.type.should.be.eq(type);
+                    field.data_type.should.be.eq(dataType);
+                    done();
+                });
+        });
+    });
+
+    it("should not take the losing type's format for a nested field", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ o: { c: "2024-01-01T00:00:00Z" } }, { o: { c: 5 } }, { o: { c: 7 } }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                res.body.result.schema.properties.o.properties.c.data_type.should.be.eq("integer");
+                done();
+            });
+    });
+
+    it("should not keep array items on a field that resolves to an object", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ c: [1, 2] }, { c: { x: 1 } }, { c: { x: 2 } }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.c;
+                field.type.should.be.eq("object");
+                field.should.not.have.property("items");
+                done();
+            });
+    });
+
     cases.forEach(([name, records]) => {
         it(`should resolve a field to its non-null type for ${name}`, (done) => {
             chai
