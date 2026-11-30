@@ -69,6 +69,20 @@ describe("GENERATE DATA SCHEMA API", () => {
         ["a string majority", [{ c: "a" }, { c: null }, { c: "b" }]]
     ];
 
+    it("should keep the date-time data type of a field that is null in some records", (done) => {
+        chai
+            .request(app)
+            .post("/v2/datasets/dataschema")
+            .send(sampleWith([{ c: "2024-01-01T00:00:00Z" }, { c: null }, { c: "2024-02-01T00:00:00Z" }]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const field = res.body.result.schema.properties.c;
+                field.type.should.be.eq("string");
+                field.data_type.should.be.eq("date-time");
+                done();
+            });
+    });
+
     cases.forEach(([name, records]) => {
         it(`should resolve a field to its non-null type for ${name}`, (done) => {
             chai

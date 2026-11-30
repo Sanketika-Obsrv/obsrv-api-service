@@ -41,7 +41,7 @@ export class SchemaHandler {
     private updateDataTypes(schema: any, conflict: ConflictTypes): any {
         const { absolutePath, schema: { resolution } } = conflict;
         return _.set(schema, `${absolutePath}`, {
-            ...schema[absolutePath],
+            ..._.get(schema, absolutePath),
             ...{
                 type: resolution.value || _.first(conflict.schema.values),
                 oneof: conflict.schema.values.map(key => {
@@ -84,7 +84,7 @@ export class SchemaHandler {
         const types = _.get(fieldData, type);
         types && types.map((item: any) => {
             const storeFormat = _.get(dataMappingPaths, item.type);
-            // item.type can be "null", which has no store format mapping
+            // Some oneof types (e.g. float, double) have no store format mapping
             if (!storeFormat) return;
             arrivalSuggestions.push({ type: _.first(storeFormat.split(".")) });
         })
