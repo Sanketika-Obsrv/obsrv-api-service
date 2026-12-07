@@ -39,16 +39,15 @@ const send = async (payload: Record<string, any>, topic: string) => {
   }
 }
 
-const admin = kafka.admin();
-
 const isHealthy = async () => {
+  const admin = kafka.admin();
   try {
     await admin.connect();
     return true
   } catch (error) {
     logger.debug("Failed to connect to Kafka:", error);
   } finally {
-    await admin.disconnect();
+    await admin.disconnect().catch(() => undefined);
   }
   return false;
 }

@@ -8,6 +8,12 @@ export const connectionConfig = {
         database: env.postgres_database || "obsrv",
         username: env.postgres_username || "postgres",
         password: env.postgres_password || "postgres",
+        pool: {
+            max: env.postgres_pool_max ? parseInt(env.postgres_pool_max) : 2,
+            min: env.postgres_pool_min ? parseInt(env.postgres_pool_min) : 1,
+            acquire: env.postgres_pool_acquire_ms ? parseInt(env.postgres_pool_acquire_ms) : 30000,
+            idle: env.postgres_pool_idle_ms ? parseInt(env.postgres_pool_idle_ms) : 10000
+        }
     },
     kafka: {
         "config": {
