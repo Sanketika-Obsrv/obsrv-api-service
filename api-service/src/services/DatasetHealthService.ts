@@ -100,7 +100,7 @@ export const getInfraHealth = async (isMasterDataset: boolean): Promise<{ compon
     getDruidHealthStatus(),
     getFlinkHealthStatus(),
     unhealthyAfterTimeout(getKafkaHealthStatus()),
-    isMasterDataset ? getRedisHealthStatus() : Promise.resolve(HealthStatus.Healthy)
+    isMasterDataset ? unhealthyAfterTimeout(getRedisHealthStatus()) : Promise.resolve(HealthStatus.Healthy)
   ])
   const components = [
     { "type": "postgres", "status": postgres },

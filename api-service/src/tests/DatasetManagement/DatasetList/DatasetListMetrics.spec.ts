@@ -9,6 +9,7 @@ import * as druidConnection from "../../../connections/druidConnection";
 import * as healthService from "../../../services/DatasetHealthService";
 import * as databaseConnection from "../../../connections/databaseConnection";
 import * as kafkaConnection from "../../../connections/kafkaConnection";
+import * as redis from "redis";
 import { enrichDatasetsWithMetrics, resetDatasetListMetricsCache } from "../../../controllers/DatasetList/DatasetListMetrics";
 import { config } from "../../../configs/Config";
 import { intFromEnv } from "../../../configs/intFromEnv";
@@ -282,17 +283,40 @@ describe("INFRA HEALTH", () => {
         expect(_.find(result.components, { type: "flink" })).to.include({ status: "Healthy" });
     });
 
-    it("runs the infra checks in parallel", async () => {
-        chai.spy.on(databaseConnection, "health", () => delayed([], 150));
-        chai.spy.on(druidConnection.druidHttpService, "get", () => delayed({ data: true }, 150));
-        chai.spy.on(kafkaConnection, "isHealthy", () => delayed(true, 150));
-        mockFlink(150);
+    it("runs the infra checks in parallel: every check starts before any finishes", async () => {
+        let firstFinishedWithStarted = -1;
+        const started: string[] = [];
+        const tracked = <T>(name: string, value: T) => {
+            started.push(name);
+            return delayed(value, 50).then((result) => {
+                if (firstFinishedWithStarted < 0) firstFinishedWithStarted = started.length;
+                return result;
+            });
+        };
+        chai.spy.on(databaseConnection, "health", () => tracked("postgres", []));
+        chai.spy.on(druidConnection.druidHttpService, "get", () => tracked("druid", { data: true }));
+        chai.spy.on(kafkaConnection, "isHealthy", () => tracked("kafka", true));
+        mockFlink(0);
+
+        await healthService.getInfraHealth(false);
+
+        expect(firstFinishedWithStarted).to.equal(3);
+    });
+
+    it("reports a hung Redis check as unhealthy for master datasets", async () => {
+        chai.spy.on(databaseConnection, "health", () => Promise.resolve([]));
+        chai.spy.on(druidConnection.druidHttpService, "get", () => Promise.resolve({ data: true }));
+        chai.spy.on(kafkaConnection, "isHealthy", () => Promise.resolve(true));
+        mockFlink(0);
+        const redisClient: any = { on: () => redisClient, connect: () => new Promise(() => undefined), isOpen: false };
+        chai.spy.on(redis, "createClient", () => redisClient);
 
         const startedAt = Date.now();
-        const result = await healthService.getInfraHealth(false);
+        const result = await healthService.getInfraHealth(true);
 
-        expect(Date.now() - startedAt).to.be.lessThan(400);
-        expect(result.status).to.equal("Healthy");
+        expect(Date.now() - startedAt).to.be.at.least(config.health_check_timeout_ms - 5).and.lessThan(2000);
+        expect(_.find(result.components, { type: "redis" })).to.include({ status: "UnHealthy" });
+        expect(_.find(result.components, { type: "kafka" })).to.include({ status: "Healthy" });
     });
 });
 
