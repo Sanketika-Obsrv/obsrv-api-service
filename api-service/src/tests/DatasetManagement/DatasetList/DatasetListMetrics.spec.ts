@@ -9,6 +9,7 @@ import * as druidConnection from "../../../connections/druidConnection";
 import * as healthService from "../../../services/DatasetHealthService";
 import { enrichDatasetsWithMetrics, resetDatasetListMetricsCache } from "../../../controllers/DatasetList/DatasetListMetrics";
 import { config } from "../../../configs/Config";
+import { intFromEnv } from "../../../configs/intFromEnv";
 import { TestInputsForDatasetList } from "./Fixtures";
 
 chai.use(spies);
@@ -56,27 +57,32 @@ describe("DATASET LIST METRICS", () => {
         expect(_.every(result, { health: "Healthy" })).to.be.true;
     });
 
-    it("does not health-check or query metrics for Retired and Purged datasets", async () => {
+    it("health-checks only Live datasets but still returns metrics for Retired and Purged ones", async () => {
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
         const processing = chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const retiredWithSize = { ...retired, datasource_ref: "orders.1_day" };
 
-        const result = await enrichDatasetsWithMetrics([liveEvent, retired, purged]);
+        const result = await enrichDatasetsWithMetrics([liveEvent, retiredWithSize, purged]);
 
         const checkedIds = _.map((processing as any).__spy.calls[0][0], "dataset_id");
         expect(checkedIds).to.deep.equal(["orders"]);
-        expect(_.find(result, { dataset_id: "old-orders" })).to.include({ health: null, metrics: null });
-        expect(_.find(result, { dataset_id: "older-orders" })).to.include({ health: null, metrics: null });
-        expect(_.every(druidPayloads, (payload) => !_.includes(payload.filter.values || payload.filter.fields[0].values, "old-orders"))).to.be.true;
+        const retiredRow = _.find(result, { dataset_id: "old-orders" });
+        expect(retiredRow).to.deep.include({ health: null, unhealthy_components: [] });
+        expect(retiredRow?.metrics).to.include({ storage_size_bytes: 100, total_events: 0 });
+        expect(_.find(result, { dataset_id: "older-orders" })?.metrics).to.be.an("object");
+        expect(_.every(druidPayloads, (payload) => _.includes(payload.filter.values || payload.filter.fields[0].values, "old-orders"))).to.be.true;
     });
 
-    it("makes no backend calls when there are no Live datasets", async () => {
+    it("skips health checks but returns metrics when there are no Live datasets", async () => {
         const infra = chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        const processing = chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
 
         const result = await enrichDatasetsWithMetrics([retired, purged]);
 
         expect(infra).to.not.have.been.called();
-        expect(druidPayloads).to.have.length(0);
-        expect(_.every(result, { health: null, metrics: null })).to.be.true;
+        expect(processing).to.not.have.been.called();
+        expect(druidPayloads).to.have.length(4);
+        expect(_.every(result, (row) => row.health === null && _.isObject(row.metrics))).to.be.true;
     });
 
     it("bounds the total events query to the configured look-back instead of all time", async () => {
@@ -206,6 +212,16 @@ describe("PROCESSING HEALTH FOR DATASETS", () => {
         expect(_.find(result.orders.components, { type: "denormFailureCount" })).to.include({ status: "Healthy" });
     });
 
+    it("stops starting new datasets once the deadline has passed", async () => {
+        chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
+        const prometheus = nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
+
+        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "master" }], 1, undefined, Date.now() - 1);
+
+        expect(result).to.deep.equal({});
+        expect(prometheus.isDone()).to.be.false;
+    });
+
     it("marks processing unhealthy when the Druid stats query fails", async () => {
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.reject(new Error("timeout of 10000ms exceeded")));
         nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
@@ -214,5 +230,14 @@ describe("PROCESSING HEALTH FOR DATASETS", () => {
 
         expect(result.orders.status).to.equal("UnHealthy");
         expect(_.find(result.orders.components, { type: "eventsProcessedCount" })).to.include({ status: "UnHealthy" });
+    });
+});
+
+describe("INT FROM ENV", () => {
+    it("parses numbers and falls back to the default for missing or invalid values", () => {
+        expect(intFromEnv("15000", 20000)).to.equal(15000);
+        expect(intFromEnv(undefined, 20000)).to.equal(20000);
+        expect(intFromEnv("", 20000)).to.equal(20000);
+        expect(intFromEnv("abc", 20000)).to.equal(20000);
     });
 });

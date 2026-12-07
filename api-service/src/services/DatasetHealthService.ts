@@ -512,11 +512,11 @@ export const restartDruidIndexers = async (datasources: any) => {
   await Promise.all(_.map(datasources, (datasource) => restartDruidSupervisors(datasource["datasource"])))
 }
 
-const mapWithConcurrency = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> => {
-  const results: R[] = new Array(items.length)
+const mapWithConcurrency = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>, shouldStop: () => boolean = () => false): Promise<(R | undefined)[]> => {
+  const results: (R | undefined)[] = new Array(items.length)
   let next = 0
   const worker = async () => {
-    while (next < items.length) {
+    while (next < items.length && !shouldStop()) {
       const index = next++
       results[index] = await fn(items[index])
     }
@@ -555,7 +555,7 @@ const getProcessingStatsToday = async (datasetIds: string[], timeout?: number): 
   }, {})
 }
 
-export const getProcessingHealthForDatasets = async (datasets: Record<string, any>[], prometheusConcurrency: number, timeout?: number): Promise<Record<string, { components: any[], status: string }>> => {
+export const getProcessingHealthForDatasets = async (datasets: Record<string, any>[], prometheusConcurrency: number, timeout?: number, deadlineAt?: number): Promise<Record<string, { components: any[], status: string }>> => {
   const threshold = await SystemConfig.getThresholds("processing")
   let stats: Record<string, { count: number, processing_time: number }> | undefined
   try {
@@ -591,6 +591,10 @@ export const getProcessingHealthForDatasets = async (datasets: Record<string, an
     ]
     const status = _.some(components, (component) => component.status == HealthStatus.UnHealthy) ? HealthStatus.UnHealthy : HealthStatus.Healthy
     return [datasetId, { components, status }] as [string, { components: any[], status: string }]
-  })
-  return _.fromPairs(results)
+  }, () => deadlineAt !== undefined && Date.now() >= deadlineAt)
+  const completed = _.compact(results)
+  if (completed.length < datasets.length) {
+    logger.warn({ message: "Processing health deadline reached, skipped remaining datasets", checked: completed.length, skipped: datasets.length - completed.length })
+  }
+  return _.fromPairs(completed)
 }
