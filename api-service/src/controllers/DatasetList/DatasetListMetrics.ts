@@ -168,12 +168,14 @@ const computeSnapshot = async (datasets: Record<string, any>[]): Promise<Metrics
     const startedAt = Date.now();
     const uniqueDatasets = _.uniqBy(datasets, "dataset_id");
     const datasetIds = _.map(uniqueDatasets, "dataset_id");
+    const liveDatasets = _.filter(uniqueDatasets, (dataset) => dataset.status === DatasetStatus.Live);
     const now = dayjs.utc().startOf("day");
     const startOfToday = now.toISOString();
     const startOfYesterday = now.subtract(1, "day").toISOString();
     const endOfToday = now.add(1, "day").toISOString();
     const totalEventsStart = now.subtract(listConfig.total_events_lookback_days, "day").toISOString();
-    const hasMasterDataset = _.some(uniqueDatasets, (dataset) => dataset.type === DatasetType.master);
+    const hasMasterDataset = _.some(liveDatasets, (dataset) => dataset.type === DatasetType.master);
+    const healthDeadlineAt = startedAt + listConfig.deadline_ms;
 
     const [totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, infra, processing] = await Promise.all([
         withDeadline(executeBatchQuery(batchTotalEventsQuery(`${totalEventsStart}/${endOfToday}`, datasetIds), "total_events_count"), {}, "total events"),
@@ -181,12 +183,14 @@ const computeSnapshot = async (datasets: Record<string, any>[]): Promise<Metrics
         withDeadline(executeBatchQuery(batchTotalEventsQuery(`${startOfYesterday}/${startOfToday}`, datasetIds), "total_events_count"), {}, "events yesterday"),
         withDeadline(executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count"), {}, "failed today"),
         withDeadline(getDruidDatasourceSizes(), {}, "datasource sizes"),
-        withDeadline(getInfraHealth(hasMasterDataset), null, "infra health"),
-        withDeadline(getProcessingHealthForDatasets(uniqueDatasets, listConfig.prometheus_concurrency, listConfig.deadline_ms), null, "processing health")
+        liveDatasets.length ? withDeadline(getInfraHealth(hasMasterDataset), null, "infra health") : Promise.resolve(null),
+        liveDatasets.length
+            ? withDeadline(getProcessingHealthForDatasets(liveDatasets, listConfig.prometheus_concurrency, listConfig.deadline_ms, healthDeadlineAt), null, "processing health")
+            : Promise.resolve(null)
     ]);
 
-    logger.info({ message: "Dataset list metrics computed", datasets: datasetIds.length, duration_ms: Date.now() - startedAt, infra_health: !!infra, processing_health: !!processing });
-    return { totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, health: buildHealthSummaries(uniqueDatasets, infra, processing) };
+    logger.info({ message: "Dataset list metrics computed", datasets: datasetIds.length, live_datasets: liveDatasets.length, duration_ms: Date.now() - startedAt, infra_health: !!infra, processing_health: !!processing });
+    return { totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, health: buildHealthSummaries(liveDatasets, infra, processing) };
 };
 
 let cachedSnapshot: { key: string; expiresAt: number; snapshot: MetricsSnapshot } | undefined;
@@ -197,7 +201,7 @@ const inflightSnapshots = new Map<string, Promise<MetricsSnapshot>>();
  * an in-flight request is reused, and a finished one is cached for cache_ttl_ms.
  */
 const getSnapshot = (datasets: Record<string, any>[]): Promise<MetricsSnapshot> => {
-    const key = _.sortBy(_.uniq(_.map(datasets, (dataset) => `${dataset.dataset_id}:${dataset.type}`))).join(",");
+    const key = _.sortBy(_.uniq(_.map(datasets, (dataset) => `${dataset.dataset_id}:${dataset.type}:${dataset.status}`))).join(",");
     if (cachedSnapshot && cachedSnapshot.key === key && cachedSnapshot.expiresAt > Date.now()) {
         return Promise.resolve(cachedSnapshot.snapshot);
     }
@@ -224,22 +228,18 @@ export const resetDatasetListMetricsCache = () => {
 };
 
 /**
- * Enrich Live datasets with health and metrics. Retired, Purged and draft datasets
- * receive null health and metrics.
+ * Enrich datasets with metrics. Only Live datasets are health-checked; Retired and Purged
+ * datasets get metrics (the consoles show their volume and size) but null health.
  */
 export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[]): Promise<Record<string, any>[]> => {
     if (datasets.length === 0) return [];
 
-    const liveDatasets = _.filter(datasets, (dataset) => dataset.status === DatasetStatus.Live);
-    const snapshot = liveDatasets.length ? await getSnapshot(liveDatasets) : undefined;
+    const snapshot = await getSnapshot(datasets);
 
     return datasets.map((dataset) => {
-        if (!snapshot || dataset.status !== DatasetStatus.Live) {
-            return { ...dataset, health: null, unhealthy_components: [], metrics: null };
-        }
         const id = dataset.dataset_id;
         const datasourceRef: string | undefined = dataset.datasource_ref;
-        const healthInfo = snapshot.health[id] || { health: null, unhealthy_components: [] };
+        const healthInfo = (dataset.status === DatasetStatus.Live && snapshot.health[id]) || { health: null, unhealthy_components: [] };
         return {
             ...dataset,
             health: healthInfo.health,
