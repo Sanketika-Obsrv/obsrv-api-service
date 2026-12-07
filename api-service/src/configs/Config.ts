@@ -1,5 +1,7 @@
 // These configurations provide settings and values for various aspects of dataset management, data ingestion, and table configurations in a system.
 
+import { intFromEnv } from "./intFromEnv";
+
 const env = process.env.system_env || "obsrv"
 
 const getCloudConfigs = () => {
@@ -151,5 +153,12 @@ export const config = {
   },
   "dataset_filter_config": {
     "status_filter_limit": process.env.status_filter_limit ? parseInt(process.env.status_filter_limit) : 10 // Maximum number of filters allowed in a dataset
+  },
+  "health_check_timeout_ms": intFromEnv(process.env.health_check_timeout_ms, 10000),
+  "dataset_list_config": {
+    "cache_ttl_ms": intFromEnv(process.env.dataset_list_cache_ttl_ms, 30000),
+    "deadline_ms": intFromEnv(process.env.dataset_list_deadline_ms, 20000),
+    "total_events_lookback_days": intFromEnv(process.env.dataset_list_total_events_lookback_days, 30),
+    "prometheus_concurrency": intFromEnv(process.env.dataset_list_prometheus_concurrency, 5)
   }
 }

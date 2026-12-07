@@ -1,4 +1,6 @@
 
+import { intFromEnv } from "./intFromEnv";
+
 const env = process.env;
 
 export const connectionConfig = {
@@ -8,6 +10,12 @@ export const connectionConfig = {
         database: env.postgres_database || "obsrv",
         username: env.postgres_username || "postgres",
         password: env.postgres_password || "postgres",
+        pool: {
+            max: intFromEnv(env.postgres_pool_max, 2),
+            min: intFromEnv(env.postgres_pool_min, 1, 0),
+            acquire: intFromEnv(env.postgres_pool_acquire_ms, 30000),
+            idle: intFromEnv(env.postgres_pool_idle_ms, 10000)
+        }
     },
     kafka: {
         "config": {
