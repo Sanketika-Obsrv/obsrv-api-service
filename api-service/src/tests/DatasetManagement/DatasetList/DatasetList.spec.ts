@@ -12,6 +12,9 @@ import { DatasetDraft } from "../../../models/DatasetDraft";
 import * as druidConnection from "../../../connections/druidConnection";
 import * as healthService from "../../../services/DatasetHealthService";
 import { resetDatasetListMetricsCache } from "../../../controllers/DatasetList/DatasetListMetrics";
+import { userService } from "../../../services/UserService";
+import { config } from "../../../configs/Config";
+import { buildRbacToken, NO_ACCESS_ROLE } from "../../helpers/rbacTestHelper";
 
 chai.use(spies);
 chai.should();
@@ -32,6 +35,7 @@ describe("DATASET LIST API", () => {
 
     afterEach(() => {
         chai.spy.restore();
+        config.is_RBAC_enabled = "false";
     });
 
     it("Dataset list success: When no filters are provided", (done) => {
@@ -131,4 +135,19 @@ describe("DATASET LIST API", () => {
             });
     });
 
-})
+    it("Dataset list failure: RBAC enabled and user lacks a valid role", (done) => {
+        config.is_RBAC_enabled = "true";
+        chai.spy.on(userService, "getUser", () => {
+            return Promise.resolve({ roles: [NO_ACCESS_ROLE] })
+        })
+        chai
+            .request(app)
+            .post("/v2/datasets/list")
+            .set("Authorization", `Bearer ${buildRbacToken()}`)
+            .send(TestInputsForDatasetList.REQUEST_WITHOUT_FILTERS)
+            .end((err, res) => {
+                res.should.have.status(httpStatus.FORBIDDEN);
+                done();
+            });
+    });
+});
