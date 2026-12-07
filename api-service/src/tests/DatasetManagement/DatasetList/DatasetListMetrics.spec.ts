@@ -7,6 +7,8 @@ import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import * as druidConnection from "../../../connections/druidConnection";
 import * as healthService from "../../../services/DatasetHealthService";
+import * as databaseConnection from "../../../connections/databaseConnection";
+import * as kafkaConnection from "../../../connections/kafkaConnection";
 import { enrichDatasetsWithMetrics, resetDatasetListMetricsCache } from "../../../controllers/DatasetList/DatasetListMetrics";
 import { config } from "../../../configs/Config";
 import { intFromEnv } from "../../../configs/intFromEnv";
@@ -162,6 +164,18 @@ describe("DATASET LIST METRICS", () => {
         expect(infra).to.have.been.called.once;
     });
 
+    it("keeps separate cached results for different dataset sets", async () => {
+        const infra = chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        await enrichDatasetsWithMetrics([liveEvent]);
+        await enrichDatasetsWithMetrics([liveMaster]);
+        await enrichDatasetsWithMetrics([liveEvent]);
+        await enrichDatasetsWithMetrics([liveMaster]);
+
+        expect(infra).to.have.been.called.twice;
+    });
+
     it("recomputes once the cache expires", async () => {
         config.dataset_list_config.cache_ttl_ms = 0;
         const infra = chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
@@ -233,11 +247,67 @@ describe("PROCESSING HEALTH FOR DATASETS", () => {
     });
 });
 
+describe("INFRA HEALTH", () => {
+    const originalTimeout = config.health_check_timeout_ms;
+    const flinkUrls = _.uniq([config.flink_job_configs.masterdata_processor_job_manager_url, config.flink_job_configs.pipeline_merged_job_manager_url]);
+    const delayed = <T>(value: T, ms: number) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+
+    beforeEach(() => {
+        config.health_check_timeout_ms = 300;
+    });
+
+    afterEach(() => {
+        chai.spy.restore();
+        nock.cleanAll();
+        config.health_check_timeout_ms = originalTimeout;
+    });
+
+    const mockFlink = (delayMs: number) => _.forEach(flinkUrls, (url) =>
+        nock(url).persist().get("/jobs").delay(delayMs).reply(200, { jobs: [{ status: "RUNNING" }] }));
+
+    it("reports a hung Kafka check as unhealthy without dropping the other components", async () => {
+        chai.spy.on(databaseConnection, "health", () => Promise.resolve([]));
+        chai.spy.on(druidConnection.druidHttpService, "get", () => Promise.resolve({ data: true }));
+        chai.spy.on(kafkaConnection, "isHealthy", () => new Promise(() => undefined));
+        mockFlink(0);
+
+        const startedAt = Date.now();
+        const result = await healthService.getInfraHealth(false);
+
+        expect(Date.now() - startedAt).to.be.lessThan(1000);
+        expect(result.status).to.equal("UnHealthy");
+        expect(_.find(result.components, { type: "kafka" })).to.include({ status: "UnHealthy" });
+        expect(_.find(result.components, { type: "postgres" })).to.include({ status: "Healthy" });
+        expect(_.find(result.components, { type: "druid" })).to.include({ status: "Healthy" });
+        expect(_.find(result.components, { type: "flink" })).to.include({ status: "Healthy" });
+    });
+
+    it("runs the infra checks in parallel", async () => {
+        chai.spy.on(databaseConnection, "health", () => delayed([], 150));
+        chai.spy.on(druidConnection.druidHttpService, "get", () => delayed({ data: true }, 150));
+        chai.spy.on(kafkaConnection, "isHealthy", () => delayed(true, 150));
+        mockFlink(150);
+
+        const startedAt = Date.now();
+        const result = await healthService.getInfraHealth(false);
+
+        expect(Date.now() - startedAt).to.be.lessThan(400);
+        expect(result.status).to.equal("Healthy");
+    });
+});
+
 describe("INT FROM ENV", () => {
     it("parses numbers and falls back to the default for missing or invalid values", () => {
         expect(intFromEnv("15000", 20000)).to.equal(15000);
         expect(intFromEnv(undefined, 20000)).to.equal(20000);
         expect(intFromEnv("", 20000)).to.equal(20000);
         expect(intFromEnv("abc", 20000)).to.equal(20000);
+    });
+
+    it("falls back to the default for values below the minimum", () => {
+        expect(intFromEnv("0", 20000)).to.equal(20000);
+        expect(intFromEnv("-5", 20000)).to.equal(20000);
+        expect(intFromEnv("0", 1, 0)).to.equal(0);
+        expect(intFromEnv("-1", 1, 0)).to.equal(1);
     });
 });
