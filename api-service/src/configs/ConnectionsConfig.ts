@@ -12,7 +12,7 @@ export const connectionConfig = {
         password: env.postgres_password || "postgres",
         pool: {
             max: intFromEnv(env.postgres_pool_max, 2),
-            min: intFromEnv(env.postgres_pool_min, 1),
+            min: intFromEnv(env.postgres_pool_min, 1, 0),
             acquire: intFromEnv(env.postgres_pool_acquire_ms, 30000),
             idle: intFromEnv(env.postgres_pool_idle_ms, 10000)
         }

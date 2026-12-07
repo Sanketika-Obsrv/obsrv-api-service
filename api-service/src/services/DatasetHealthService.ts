@@ -12,9 +12,9 @@ import { SystemConfig } from "./SystemConfig";
 import { datasetService } from "./DatasetService";
 const dateFormat = "YYYY-MM-DDT00:00:00+05:30"
 
-const healthCheckTimeout = config.health_check_timeout_ms
+const healthCheckTimeout = () => config.health_check_timeout_ms
 
-const prometheusInstance = axios.create({ baseURL: config?.query_api?.prometheus?.url, headers: { "Content-Type": "application/json" }, timeout: healthCheckTimeout })
+const prometheusInstance = axios.create({ baseURL: config?.query_api?.prometheus?.url, headers: { "Content-Type": "application/json" } })
 
 const prometheusQueries = {
   validationFailure: "sum(sum_over_time(flink_taskmanager_job_task_operator_PipelinePreprocessorJob_DATASETID_validator_failed_count[1d]))",
@@ -74,7 +74,7 @@ const getDatasetIdForMetrics = (datasetId: string) => {
 const queryMetrics = async (datasetId: string, query: string) => {
   const queryWithDatasetId = query.replace("DATASETID", getDatasetIdForMetrics(datasetId))
   try { 
-    const { data } = await prometheusInstance.get("/api/v1/query", { params: {query: queryWithDatasetId} })
+    const { data } = await prometheusInstance.get("/api/v1/query", { params: {query: queryWithDatasetId}, timeout: healthCheckTimeout() })
     return { count: _.toInteger(_.get(data, "data.result[0].value[1]", "0")) || 0, health: HealthStatus.Healthy }
   } catch (error) {
     logger.error(error)
@@ -83,12 +83,25 @@ const queryMetrics = async (datasetId: string, query: string) => {
   
 }
 
+const unhealthyAfterTimeout = (check: Promise<HealthStatus>): Promise<HealthStatus> => {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<HealthStatus>((resolve) => {
+    timer = setTimeout(() => resolve(HealthStatus.UnHealthy), healthCheckTimeout())
+  })
+  return Promise.race([check, timeout]).then((status) => {
+    clearTimeout(timer)
+    return status
+  })
+}
+
 export const getInfraHealth = async (isMasterDataset: boolean): Promise<{ components: any, status: string }> => {
-  const postgres = await getPostgresStatus()
-  const druid = await getDruidHealthStatus()
-  const flink = await getFlinkHealthStatus()
-  const kafka = await getKafkaHealthStatus()
-  let redis = HealthStatus.Healthy
+  const [postgres, druid, flink, kafka, redis] = await Promise.all([
+    unhealthyAfterTimeout(getPostgresStatus()),
+    getDruidHealthStatus(),
+    getFlinkHealthStatus(),
+    unhealthyAfterTimeout(getKafkaHealthStatus()),
+    isMasterDataset ? getRedisHealthStatus() : Promise.resolve(HealthStatus.Healthy)
+  ])
   const components = [
     { "type": "postgres", "status": postgres },
     { "type": "kafka", "status": kafka },
@@ -96,7 +109,6 @@ export const getInfraHealth = async (isMasterDataset: boolean): Promise<{ compon
     { "type": "flink", "status": flink }
   ]
   if (isMasterDataset) {
-    redis = await getRedisHealthStatus()
     components.push({ "type": "redis", "status": redis })
   }
   const status = [postgres, redis, kafka, druid, flink].includes(HealthStatus.UnHealthy) ? HealthStatus.UnHealthy : HealthStatus.Healthy
@@ -300,7 +312,7 @@ const getPostgresStatus = async (): Promise<HealthStatus> => {
 }
 
 const connectToRedis = async (url: string) => {
-  const client = createClient({ url, socket: { connectTimeout: healthCheckTimeout, reconnectStrategy: false } })
+  const client = createClient({ url, socket: { connectTimeout: healthCheckTimeout(), reconnectStrategy: false } })
   client.on("error", (err: any) => logger.debug(err))
   try {
     await client.connect()
@@ -336,8 +348,8 @@ const getKafkaHealthStatus = async () => {
 export const getFlinkHealthStatus = async () => {
   try {
     const responses = await Promise.all(
-      [axios.get(config?.flink_job_configs?.masterdata_processor_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout }),
-      axios.get(config?.flink_job_configs?.pipeline_merged_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout })]
+      [axios.get(config?.flink_job_configs?.masterdata_processor_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout() }),
+      axios.get(config?.flink_job_configs?.pipeline_merged_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout() })]
     )
     const isHealthy = _.every(responses, (response: any) => {
       const { data = {} } = response;
@@ -352,7 +364,7 @@ export const getFlinkHealthStatus = async () => {
 
 const getDruidHealthStatus = async () => {
   try {
-    const { data = false } = await druidHttpService.get("/status/health", { timeout: healthCheckTimeout })
+    const { data = false } = await druidHttpService.get("/status/health", { timeout: healthCheckTimeout() })
     return data ? HealthStatus.Healthy : HealthStatus.UnHealthy
   } catch (error) {
     logger.error(error)

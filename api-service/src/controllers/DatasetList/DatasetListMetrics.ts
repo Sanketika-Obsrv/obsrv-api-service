@@ -193,8 +193,22 @@ const computeSnapshot = async (datasets: Record<string, any>[]): Promise<Metrics
     return { totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, health: buildHealthSummaries(liveDatasets, infra, processing) };
 };
 
-let cachedSnapshot: { key: string; expiresAt: number; snapshot: MetricsSnapshot } | undefined;
+const MAX_CACHED_SNAPSHOTS = 10;
+const cachedSnapshots = new Map<string, { expiresAt: number; snapshot: MetricsSnapshot }>();
 const inflightSnapshots = new Map<string, Promise<MetricsSnapshot>>();
+
+const cacheSnapshot = (key: string, snapshot: MetricsSnapshot) => {
+    const now = Date.now();
+    cachedSnapshots.forEach((entry, cachedKey) => {
+        if (entry.expiresAt <= now) cachedSnapshots.delete(cachedKey);
+    });
+    cachedSnapshots.delete(key);
+    cachedSnapshots.set(key, { expiresAt: now + listConfig.cache_ttl_ms, snapshot });
+    if (cachedSnapshots.size > MAX_CACHED_SNAPSHOTS) {
+        const oldestKey = cachedSnapshots.keys().next().value;
+        if (oldestKey !== undefined) cachedSnapshots.delete(oldestKey);
+    }
+};
 
 /**
  * Concurrent and repeated list calls for the same set of datasets share one computation:
@@ -202,14 +216,15 @@ const inflightSnapshots = new Map<string, Promise<MetricsSnapshot>>();
  */
 const getSnapshot = (datasets: Record<string, any>[]): Promise<MetricsSnapshot> => {
     const key = _.sortBy(_.uniq(_.map(datasets, (dataset) => `${dataset.dataset_id}:${dataset.type}:${dataset.status}`))).join(",");
-    if (cachedSnapshot && cachedSnapshot.key === key && cachedSnapshot.expiresAt > Date.now()) {
-        return Promise.resolve(cachedSnapshot.snapshot);
+    const cached = cachedSnapshots.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+        return Promise.resolve(cached.snapshot);
     }
     const inflight = inflightSnapshots.get(key);
     if (inflight) return inflight;
     const pending = computeSnapshot(datasets).then(
         (snapshot) => {
-            cachedSnapshot = { key, expiresAt: Date.now() + listConfig.cache_ttl_ms, snapshot };
+            cacheSnapshot(key, snapshot);
             inflightSnapshots.delete(key);
             return snapshot;
         },
@@ -223,7 +238,7 @@ const getSnapshot = (datasets: Record<string, any>[]): Promise<MetricsSnapshot> 
 };
 
 export const resetDatasetListMetricsCache = () => {
-    cachedSnapshot = undefined;
+    cachedSnapshots.clear();
     inflightSnapshots.clear();
 };
 
