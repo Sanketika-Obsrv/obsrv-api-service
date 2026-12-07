@@ -13,6 +13,7 @@ import * as druidConnection from "../../../connections/druidConnection";
 import * as DatasetHealthService from "../../../services/DatasetHealthService";
 import { userService } from "../../../services/UserService";
 import { config } from "../../../configs/Config";
+import { resetDatasetListMetricsCache } from "../../../controllers/DatasetList/DatasetListMetrics";
 import { buildRbacToken, NO_ACCESS_ROLE } from "../../helpers/rbacTestHelper";
 
 chai.use(spies);
@@ -30,12 +31,19 @@ const stubMetricsEnrichmentDeps = () => {
     chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => {
         return Promise.resolve({ data: [] })
     })
-    chai.spy.on(DatasetHealthService, "getDatasetHealth", () => {
-        return Promise.resolve({ status: "Healthy", details: [] })
+    chai.spy.on(DatasetHealthService, "getInfraHealth", () => {
+        return Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA)
+    })
+    chai.spy.on(DatasetHealthService, "getProcessingHealthForDatasets", (datasets: any[]) => {
+        return Promise.resolve(_.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [] }])))
     })
 }
 
 describe("DATASET LIST API", () => {
+
+    beforeEach(() => {
+        resetDatasetListMetricsCache();
+    });
 
     afterEach(() => {
         chai.spy.restore();

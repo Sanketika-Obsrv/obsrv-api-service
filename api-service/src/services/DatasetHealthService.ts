@@ -12,7 +12,9 @@ import { SystemConfig } from "./SystemConfig";
 import { datasetService } from "./DatasetService";
 const dateFormat = "YYYY-MM-DDT00:00:00+05:30"
 
-const prometheusInstance = axios.create({ baseURL: config?.query_api?.prometheus?.url, headers: { "Content-Type": "application/json" } })
+const healthCheckTimeout = config.health_check_timeout_ms
+
+const prometheusInstance = axios.create({ baseURL: config?.query_api?.prometheus?.url, headers: { "Content-Type": "application/json" }, timeout: healthCheckTimeout })
 
 const prometheusQueries = {
   validationFailure: "sum(sum_over_time(flink_taskmanager_job_task_operator_PipelinePreprocessorJob_DATASETID_validator_failed_count[1d]))",
@@ -298,18 +300,16 @@ const getPostgresStatus = async (): Promise<HealthStatus> => {
 }
 
 const connectToRedis = async (url: string) => {
-  return new Promise((resolve, reject) => {
-    createClient({
-      url
-    })
-    .on("error", (err: any) => {
-      reject(err)
-    })
-    .on("connect", () => {
-      resolve("connected")
-    })
-    .connect();
-  })
+  const client = createClient({ url, socket: { connectTimeout: healthCheckTimeout, reconnectStrategy: false } })
+  client.on("error", (err: any) => logger.debug(err))
+  try {
+    await client.connect()
+    return "connected"
+  } finally {
+    if (client.isOpen) {
+      await client.quit().catch(() => client.disconnect().catch(() => undefined))
+    }
+  }
 }
 
 const getRedisHealthStatus = async () => {
@@ -336,8 +336,8 @@ const getKafkaHealthStatus = async () => {
 export const getFlinkHealthStatus = async () => {
   try {
     const responses = await Promise.all(
-      [axios.get(config?.flink_job_configs?.masterdata_processor_job_manager_url as string + "/jobs"),
-      axios.get(config?.flink_job_configs?.pipeline_merged_job_manager_url as string + "/jobs")]
+      [axios.get(config?.flink_job_configs?.masterdata_processor_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout }),
+      axios.get(config?.flink_job_configs?.pipeline_merged_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout })]
     )
     const isHealthy = _.every(responses, (response: any) => {
       const { data = {} } = response;
@@ -352,7 +352,7 @@ export const getFlinkHealthStatus = async () => {
 
 const getDruidHealthStatus = async () => {
   try {
-    const { data = false } = await druidHttpService.get("/status/health")
+    const { data = false } = await druidHttpService.get("/status/health", { timeout: healthCheckTimeout })
     return data ? HealthStatus.Healthy : HealthStatus.UnHealthy
   } catch (error) {
     logger.error(error)
@@ -510,4 +510,87 @@ return data;
 
 export const restartDruidIndexers = async (datasources: any) => {
   await Promise.all(_.map(datasources, (datasource) => restartDruidSupervisors(datasource["datasource"])))
+}
+
+const mapWithConcurrency = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> => {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await fn(items[index])
+    }
+  }
+  await Promise.all(_.times(Math.max(1, Math.min(limit, items.length)), worker))
+  return results
+}
+
+const getProcessingStatsToday = async (datasetIds: string[], timeout?: number): Promise<Record<string, { count: number, processing_time: number }>> => {
+  const startDate = moment().format(dateFormat);
+  const endDate = moment().add(1, "d").format(dateFormat);
+  const { data } = await executeNativeQuery({
+    "queryType": "groupBy",
+    "dataSource": "system-events",
+    "intervals": `${startDate}/${endDate}`,
+    "granularity": { "type": "all", "timeZone": "Asia/Kolkata" },
+    "filter": {
+      "type": "and",
+      "fields": [
+        { "type": "selector", "dimension": "ctx_module", "value": "processing" },
+        { "type": "in", "dimension": "ctx_dataset", "values": datasetIds },
+        { "type": "in", "dimension": "ctx_pdata_id", "values": ["MasterDataProcessorJob", "DruidRouterJob"] },
+        { "type": "selector", "dimension": "error_code", "value": null }
+      ]
+    },
+    "dimensions": ["ctx_dataset", "ctx_pdata_id"],
+    "aggregations": [
+      { "type": "longSum", "name": "count", "fieldName": "count" },
+      { "type": "longSum", "name": "processing_time", "fieldName": "total_processing_time" }
+    ]
+  }, timeout)
+  return _.reduce(data, (acc: Record<string, { count: number, processing_time: number }>, row: any) => {
+    const event = _.get(row, "event", {})
+    acc[`${event.ctx_dataset}|${event.ctx_pdata_id}`] = { count: event.count || 0, processing_time: event.processing_time || 0 }
+    return acc
+  }, {})
+}
+
+export const getProcessingHealthForDatasets = async (datasets: Record<string, any>[], prometheusConcurrency: number, timeout?: number): Promise<Record<string, { components: any[], status: string }>> => {
+  const threshold = await SystemConfig.getThresholds("processing")
+  let stats: Record<string, { count: number, processing_time: number }> | undefined
+  try {
+    stats = await getProcessingStatsToday(_.uniq(_.map(datasets, "dataset_id")), timeout)
+  } catch (error) {
+    logger.error(error)
+  }
+  const statsHealth = stats ? HealthStatus.Healthy : HealthStatus.UnHealthy
+  const results = await mapWithConcurrency(datasets, prometheusConcurrency, async (dataset) => {
+    const datasetId = _.get(dataset, "dataset_id")
+    const isMasterDataset = _.get(dataset, "type") == DatasetType.master
+    const row = _.get(stats, `${datasetId}|${isMasterDataset ? "MasterDataProcessorJob" : "DruidRouterJob"}`)
+    const count = row ? row.count : 0
+    const avgCount = row && row.count > 0 ? row.processing_time / row.count / 1000 : 0
+    const avgHealth = statsHealth == HealthStatus.Healthy && avgCount > threshold?.avgProcessingSpeedInSec ? HealthStatus.UnHealthy : statsHealth
+
+    const failure = await queryMetrics(datasetId, prometheusQueries.validationFailure)
+    failure.health = getProcessingComponentHealth(failure, count, threshold?.validationFailuresCount)
+    const dedupFailure = await queryMetrics(datasetId, prometheusQueries.dedupFailure)
+    dedupFailure.health = getProcessingComponentHealth(dedupFailure, count, threshold?.dedupFailuresCount)
+    const denormFailure = await queryMetrics(datasetId, prometheusQueries.denormFailure)
+    denormFailure.health = getProcessingComponentHealth(denormFailure, count, threshold?.denormFailureCount)
+    const transformFailure = await queryMetrics(datasetId, prometheusQueries.transformationFailure)
+    transformFailure.health = getProcessingComponentHealth(transformFailure, count, threshold?.transformFailureCount)
+
+    const components = [
+      { "type": "eventsProcessedCount", "count": count, "status": statsHealth },
+      { "type": "avgProcessingSpeedInSec", "count": avgCount, "status": avgHealth },
+      { "type": "validationFailuresCount", "count": failure.count, "status": failure.health },
+      { "type": "dedupFailuresCount", "count": dedupFailure.count, "status": dedupFailure.health },
+      { "type": "denormFailureCount", "count": denormFailure.count, "status": denormFailure.health },
+      { "type": "transformFailureCount", "count": transformFailure.count, "status": transformFailure.health }
+    ]
+    const status = _.some(components, (component) => component.status == HealthStatus.UnHealthy) ? HealthStatus.UnHealthy : HealthStatus.Healthy
+    return [datasetId, { components, status }] as [string, { components: any[], status: string }]
+  })
+  return _.fromPairs(results)
 }
