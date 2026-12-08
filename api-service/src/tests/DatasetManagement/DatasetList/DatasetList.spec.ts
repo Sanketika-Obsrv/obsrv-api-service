@@ -11,6 +11,7 @@ import { Dataset } from "../../../models/Dataset";
 import { DatasetDraft } from "../../../models/DatasetDraft";
 import * as druidConnection from "../../../connections/druidConnection";
 import * as DatasetHealthService from "../../../services/DatasetHealthService";
+import { masterDatasetSizeService } from "../../../services/MasterDatasetSizeService";
 import { userService } from "../../../services/UserService";
 import { config } from "../../../configs/Config";
 import { buildRbacToken, NO_ACCESS_ROLE } from "../../helpers/rbacTestHelper";
@@ -32,6 +33,9 @@ const stubMetricsEnrichmentDeps = () => {
     })
     chai.spy.on(DatasetHealthService, "getDatasetHealth", () => {
         return Promise.resolve({ status: "Healthy", details: [] })
+    })
+    chai.spy.on(masterDatasetSizeService, "getMasterDatasetSizes", () => {
+        return Promise.resolve({})
     })
 }
 
@@ -65,6 +69,31 @@ describe("DATASET LIST API", () => {
                 const result = JSON.stringify(res.body.result.data)
                 const expectedResult = JSON.stringify(TestInputsForDatasetList.VALID_RESPONSE)
                 result.should.be.eq(expectedResult)
+                done();
+            });
+    });
+
+    it("Dataset list success: Master dataset size comes from Redis", (done) => {
+        stubMetricsEnrichmentDeps();
+        chai.spy.restore(masterDatasetSizeService, "getMasterDatasetSizes");
+        chai.spy.on(masterDatasetSizeService, "getMasterDatasetSizes", () => {
+            return Promise.resolve({ "sb-telemetry": 4096 })
+        })
+        chai.spy.on(Dataset, "findAll", () => {
+            return Promise.resolve([TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA])
+        })
+        chai.spy.on(DatasetDraft, "findAll", () => {
+            return Promise.resolve([])
+        })
+        chai
+            .request(app)
+            .post("/v2/datasets/list")
+            .send(TestInputsForDatasetList.REQUEST_WITHOUT_FILTERS)
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                res.body.params.status.should.be.eq("SUCCESS")
+                const master = _.find(res.body.result.data, { dataset_id: "sb-telemetry" })
+                expect(master.metrics.storage_size_bytes).to.equal(4096)
                 done();
             });
     });

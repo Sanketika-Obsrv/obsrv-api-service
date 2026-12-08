@@ -3,6 +3,7 @@ import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import { executeNativeQuery, getDatasourceListWithSizeFromDruid } from "../../connections/druidConnection";
 import { getDatasetHealth } from "../../services/DatasetHealthService";
+import { masterDatasetSizeService } from "../../services/MasterDatasetSizeService";
 import { HealthStatus } from "../../types/DatasetModels";
 import logger from "../../logger";
 
@@ -147,6 +148,7 @@ export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[])
         eventsYesterdayMap,
         failedTodayMap,
         druidSizes,
+        masterSizes,
         healthResults
     ] = await Promise.all([
         executeBatchQuery(batchTotalEventsQuery(`${allTimeStart}/${endOfToday}`, datasetIds), "total_events_count"),
@@ -154,6 +156,7 @@ export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[])
         executeBatchQuery(batchTotalEventsQuery(`${startOfYesterday}/${startOfToday}`, datasetIds), "total_events_count"),
         executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count"),
         getDruidDatasourceSizes(),
+        masterDatasetSizeService.getMasterDatasetSizes(datasets),
         Promise.all(datasets.map((d) => getDatasetHealthSummary(d).then((h) => ({ dataset_id: d.dataset_id, ...h }))))
     ]);
 
@@ -173,7 +176,8 @@ export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[])
                 events_today: eventsTodayMap[id] ?? 0,
                 events_yesterday: eventsYesterdayMap[id] ?? 0,
                 failed_today: failedTodayMap[id] ?? 0,
-                storage_size_bytes: datasourceRef ? (druidSizes[datasourceRef] ?? 0) : 0
+                // Master datasets live in denorm Redis, so their size comes from there.
+                storage_size_bytes: masterSizes[id] ?? (datasourceRef ? (druidSizes[datasourceRef] ?? 0) : 0)
             }
         };
     });
