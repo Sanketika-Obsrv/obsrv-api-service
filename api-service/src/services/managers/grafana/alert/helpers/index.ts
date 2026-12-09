@@ -270,8 +270,8 @@ const transformRule = async ({ value, condition, metadata, isGroup }: any) => {
         grafana_alert: {
             title: name,
             condition: condition,
-            no_data_state: _.get(metadata, "no_data_state", "NoData"),
-            exec_err_state: _.get(metadata, "exec_err_state", "Error"),
+            no_data_state: _.get(value, ["metadata", "no_data_state"], "OK"),
+            exec_err_state: _.get(value, ["metadata", "exec_err_state"], "Error"),
             data: metadata,
             is_paused: false,
             ...(channel && { notification_settings: { receiver: channel } })
