@@ -2,6 +2,7 @@
     "apiGroups": {
         "general_access": [
             "api.datasets.list",
+      "api.datasets.list.metrics",
             "api.datasets.read",
             "api.datasets.export",
             "api.dataset.health",

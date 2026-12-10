@@ -3,8 +3,6 @@ import spies from "chai-spies";
 import nock from "nock";
 import { describe, it } from "mocha";
 import _ from "lodash";
-import dayjs from "dayjs";
-import utc from "dayjs/plugin/utc";
 import * as druidConnection from "../../../connections/druidConnection";
 import * as healthService from "../../../services/DatasetHealthService";
 import * as databaseConnection from "../../../connections/databaseConnection";
@@ -16,7 +14,6 @@ import { intFromEnv } from "../../../configs/intFromEnv";
 import { TestInputsForDatasetList } from "./Fixtures";
 
 chai.use(spies);
-dayjs.extend(utc);
 
 const liveEvent = { dataset_id: "orders", type: "event", status: "Live", datasource_ref: "orders.1_day" };
 const liveEventSecondPrimary = { dataset_id: "orders", type: "event", status: "Live", datasource_ref: "orders_druid" };
@@ -36,6 +33,7 @@ describe("DATASET LIST METRICS", () => {
         druidPayloads = [];
         chai.spy.on(druidConnection, "executeNativeQuery", (payload: any) => {
             druidPayloads.push(payload);
+            if (payload.dataSource === "orders.1_day") return Promise.resolve({ data: [{ result: { event_count: 1234 } }] });
             return Promise.resolve({ data: [] });
         });
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
@@ -71,9 +69,10 @@ describe("DATASET LIST METRICS", () => {
         expect(checkedIds).to.deep.equal(["orders"]);
         const retiredRow = _.find(result, { dataset_id: "old-orders" });
         expect(retiredRow).to.deep.include({ health: null, unhealthy_components: [] });
-        expect(retiredRow?.metrics).to.include({ storage_size_bytes: 100, total_events: 0 });
+        expect(retiredRow?.metrics).to.include({ storage_size_bytes: 100, total_events: 1234 });
         expect(_.find(result, { dataset_id: "older-orders" })?.metrics).to.be.an("object");
-        expect(_.every(druidPayloads, (payload) => _.includes(payload.filter.values || payload.filter.fields[0].values, "old-orders"))).to.be.true;
+        const systemEventQueries = _.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events");
+        expect(_.every(systemEventQueries, (payload) => _.includes(payload.filter.values || payload.filter.fields[0].values, "old-orders"))).to.be.true;
     });
 
     it("skips health checks but returns metrics when there are no Live datasets", async () => {
@@ -84,20 +83,61 @@ describe("DATASET LIST METRICS", () => {
 
         expect(infra).to.not.have.been.called();
         expect(processing).to.not.have.been.called();
-        expect(druidPayloads).to.have.length(4);
+        expect(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events")).to.have.length(3);
+        expect(_.map(_.filter(druidPayloads, (payload) => _.isString(payload.dataSource)), "dataSource").sort()).to.deep.equal(["old_orders", "older_orders"]);
         expect(_.every(result, (row) => row.health === null && _.isObject(row.metrics))).to.be.true;
     });
 
-    it("bounds the total events query to the configured look-back instead of all time", async () => {
+    it("counts each dataset's all-time volume from its own datasource, not system-events", async () => {
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
 
-        await enrichDatasetsWithMetrics([liveEvent]);
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
 
-        const intervals = _.map(druidPayloads, (payload) => payload.intervals.intervals[0]);
-        const expectedStart = dayjs.utc().startOf("day").subtract(config.dataset_list_config.total_events_lookback_days, "day").toISOString();
-        expect(_.some(intervals, (interval) => interval.startsWith("2000-01-01"))).to.be.false;
-        expect(_.some(intervals, (interval) => interval.startsWith(expectedStart))).to.be.true;
+        expect(result[0].metrics).to.include({ total_events: 1234 });
+        const countQuery = _.find(druidPayloads, { dataSource: "orders.1_day" });
+        expect(countQuery).to.deep.include({ queryType: "timeseries", granularity: "all", aggregations: [{ type: "count", name: "event_count" }] });
+        expect(countQuery.intervals[0]).to.match(/^1000-01-01.*\/3000-01-01/);
+        const systemEventIntervals = _.map(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events"), (payload) => payload.intervals.intervals[0]);
+        expect(_.some(systemEventIntervals, (interval) => interval.startsWith("2000-01-01"))).to.be.false;
+    });
+
+    it("gives each row of a dataset listed twice the volume of its own datasource", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveEventSecondPrimary]);
+
+        expect(_.map(result, "metrics.total_events")).to.deep.equal([1234, 0]);
+    });
+
+    it("shows 0 volume when a datasource count fails, without failing the other metrics", async () => {
+        chai.spy.restore(druidConnection, "executeNativeQuery");
+        chai.spy.on(druidConnection, "executeNativeQuery", (payload: any) =>
+            _.isString(payload.dataSource) ? Promise.reject(new Error("datasource not found")) : Promise.resolve({ data: [{ event: { ctx_dataset: "orders", total_events_count: 9 } }] }));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect(result[0].metrics).to.include({ total_events: 0, events_today: 9, storage_size_bytes: 100 });
+    });
+
+    it("keeps the volume counts that finished when the deadline is hit", async () => {
+        config.dataset_list_config.deadline_ms = 50;
+        chai.spy.restore(druidConnection, "executeNativeQuery");
+        chai.spy.on(druidConnection, "executeNativeQuery", (payload: any) => {
+            if (payload.dataSource === "orders.1_day") return Promise.resolve({ data: [{ result: { event_count: 1234 } }] });
+            if (payload.dataSource === "users_druid") return new Promise(() => undefined);
+            return Promise.resolve({ data: [] });
+        });
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveMaster]);
+
+        expect(_.find(result, { dataset_id: "orders" })?.metrics).to.include({ total_events: 1234 });
+        expect(_.find(result, { dataset_id: "users" })?.metrics).to.include({ total_events: 0 });
     });
 
     it("shows redis health only for master datasets", async () => {
@@ -175,6 +215,42 @@ describe("DATASET LIST METRICS", () => {
         await enrichDatasetsWithMetrics([liveMaster]);
 
         expect(infra).to.have.been.called.twice;
+    });
+
+    it("shares one infra health check across different dataset sets (pages)", async () => {
+        const infra = chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        const processing = chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const page1 = [liveEvent];
+        const page2 = [{ dataset_id: "payments", type: "event", status: "Live", datasource_ref: "payments.1_day" }];
+
+        await enrichDatasetsWithMetrics(page1);
+        await enrichDatasetsWithMetrics(page2);
+
+        expect(infra).to.have.been.called.once;
+        expect(processing).to.have.been.called.twice;
+    });
+
+    it("keeps health for datasets that finished when the deadline is hit", async () => {
+        config.dataset_list_config.deadline_ms = 50;
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", (_datasets: any[], _concurrency: number, _timeout: number, _deadlineAt: number, collected: Record<string, any>) => {
+            collected["orders"] = { status: "Healthy", components: [] };
+            return new Promise(() => undefined);
+        });
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveMaster]);
+
+        expect(_.find(result, { dataset_id: "orders" })).to.include({ health: "Healthy" });
+        expect(_.find(result, { dataset_id: "users" })).to.include({ health: null });
+    });
+
+    it("gives the Druid processing stats query half of the deadline", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        const processing = chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect((processing as any).__spy.calls[0][2]).to.equal(Math.floor(config.dataset_list_config.deadline_ms / 2));
     });
 
     it("recomputes once the cache expires", async () => {
