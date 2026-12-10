@@ -2,7 +2,7 @@ import _ from "lodash";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import { executeNativeQuery, getDatasourceListWithSizeFromDruid } from "../../connections/druidConnection";
-import { getInfraHealth, getProcessingHealthForDatasets } from "../../services/DatasetHealthService";
+import { getInfraHealth, getProcessingHealthForDatasets, mapWithConcurrency } from "../../services/DatasetHealthService";
 import { DatasetStatus, DatasetType, HealthStatus } from "../../types/DatasetModels";
 import { config } from "../../configs/Config";
 import logger from "../../logger";
@@ -70,7 +70,7 @@ const listConfig = config.dataset_list_config;
 type HealthSummary = { health: string | null; unhealthy_components: string[] };
 
 type MetricsSnapshot = {
-    totalEvents: Record<string, number>;
+    totalEvents: Record<string, number>; // keyed by datasource_ref
     eventsToday: Record<string, number>;
     eventsYesterday: Record<string, number>;
     failedToday: Record<string, number>;
@@ -119,6 +119,32 @@ const getDruidDatasourceSizes = async (): Promise<Record<string, number>> => {
     }
 };
 
+const ALL_TIME_INTERVAL = "1000-01-01T00:00:00.000Z/3000-01-01T00:00:00.000Z";
+const DATASOURCE_COUNT_CONCURRENCY = 5;
+
+/**
+ * All-time event count per Druid datasource, written into `counts` as each one finishes so a
+ * deadline keeps the counts already done. Datasources are ingested without rollup, so the row count
+ * is the number of events stored. Missing or failing datasources are left out (shown as 0).
+ */
+const getDatasourceEventCounts = async (datasourceRefs: string[], counts: Record<string, number>): Promise<Record<string, number>> => {
+    await mapWithConcurrency(datasourceRefs, DATASOURCE_COUNT_CONCURRENCY, async (datasourceRef) => {
+        try {
+            const result = await executeNativeQuery({
+                queryType: "timeseries",
+                dataSource: datasourceRef,
+                intervals: [ALL_TIME_INTERVAL],
+                granularity: "all",
+                aggregations: [{ type: "count", name: "event_count" }]
+            }, listConfig.deadline_ms);
+            counts[datasourceRef] = _.get(result, ["data", 0, "result", "event_count"], 0) || 0;
+        } catch (err) {
+            logger.warn({ message: `Failed to count events for datasource ${datasourceRef}`, err });
+        }
+    });
+    return counts;
+};
+
 /**
  * Resolve with the fallback if the promise fails or does not settle within the list deadline,
  * so one slow dependency cannot hold the dataset list response.
@@ -139,6 +165,22 @@ const withDeadline = <T>(promise: Promise<T>, fallback: T, label: string): Promi
         clearTimeout(timer);
         return result;
     });
+};
+
+type InfraHealth = { components: any[]; status: string };
+const infraHealthCache = new Map<boolean, { expiresAt: number; value: Promise<InfraHealth> }>();
+
+/**
+ * Infra health does not depend on the datasets, so one result is shared by every list and
+ * page-metrics call (and in-flight checks are reused) for cache_ttl_ms.
+ */
+const getCachedInfraHealth = (includeRedis: boolean): Promise<InfraHealth> => {
+    const cached = infraHealthCache.get(includeRedis);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    const value = getInfraHealth(includeRedis);
+    infraHealthCache.set(includeRedis, { expiresAt: Date.now() + listConfig.cache_ttl_ms, value });
+    value.catch(() => infraHealthCache.delete(includeRedis));
+    return value;
 };
 
 const unhealthyTypes = (components: any[]): string[] =>
@@ -173,24 +215,28 @@ const computeSnapshot = async (datasets: Record<string, any>[]): Promise<Metrics
     const startOfToday = now.toISOString();
     const startOfYesterday = now.subtract(1, "day").toISOString();
     const endOfToday = now.add(1, "day").toISOString();
-    const totalEventsStart = now.subtract(listConfig.total_events_lookback_days, "day").toISOString();
+    const datasourceRefs = _.uniq(_.compact(_.map(datasets, "datasource_ref")));
+    const datasourceEventCounts: Record<string, number> = {};
     const hasMasterDataset = _.some(liveDatasets, (dataset) => dataset.type === DatasetType.master);
     const healthDeadlineAt = startedAt + listConfig.deadline_ms;
+    const statsQueryTimeout = Math.floor(listConfig.deadline_ms / 2);
+    const completedProcessing: Record<string, { components: any[]; status: string }> = {};
 
     const [totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, infra, processing] = await Promise.all([
-        withDeadline(executeBatchQuery(batchTotalEventsQuery(`${totalEventsStart}/${endOfToday}`, datasetIds), "total_events_count"), {}, "total events"),
+        withDeadline(getDatasourceEventCounts(datasourceRefs, datasourceEventCounts), datasourceEventCounts, "total events"),
         withDeadline(executeBatchQuery(batchTotalEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "total_events_count"), {}, "events today"),
         withDeadline(executeBatchQuery(batchTotalEventsQuery(`${startOfYesterday}/${startOfToday}`, datasetIds), "total_events_count"), {}, "events yesterday"),
         withDeadline(executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count"), {}, "failed today"),
         withDeadline(getDruidDatasourceSizes(), {}, "datasource sizes"),
-        liveDatasets.length ? withDeadline(getInfraHealth(hasMasterDataset), null, "infra health") : Promise.resolve(null),
+        liveDatasets.length ? withDeadline(getCachedInfraHealth(hasMasterDataset), null, "infra health") : Promise.resolve(null),
         liveDatasets.length
-            ? withDeadline(getProcessingHealthForDatasets(liveDatasets, listConfig.prometheus_concurrency, listConfig.deadline_ms, healthDeadlineAt), null, "processing health")
+            ? withDeadline(getProcessingHealthForDatasets(liveDatasets, listConfig.prometheus_concurrency, statsQueryTimeout, healthDeadlineAt, completedProcessing), null, "processing health")
             : Promise.resolve(null)
     ]);
 
-    logger.info({ message: "Dataset list metrics computed", datasets: datasetIds.length, live_datasets: liveDatasets.length, duration_ms: Date.now() - startedAt, infra_health: !!infra, processing_health: !!processing });
-    return { totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, health: buildHealthSummaries(liveDatasets, infra, processing) };
+    const processingHealth = processing ?? (_.isEmpty(completedProcessing) ? null : completedProcessing);
+    logger.info({ message: "Dataset list metrics computed", datasets: datasetIds.length, live_datasets: liveDatasets.length, health_checked: _.size(processingHealth), duration_ms: Date.now() - startedAt, infra_health: !!infra });
+    return { totalEvents, eventsToday, eventsYesterday, failedToday, druidSizes, health: buildHealthSummaries(liveDatasets, infra, processingHealth) };
 };
 
 const MAX_CACHED_SNAPSHOTS = 10;
@@ -240,6 +286,7 @@ const getSnapshot = (datasets: Record<string, any>[]): Promise<MetricsSnapshot> 
 export const resetDatasetListMetricsCache = () => {
     cachedSnapshots.clear();
     inflightSnapshots.clear();
+    infraHealthCache.clear();
 };
 
 /**
@@ -260,7 +307,7 @@ export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[])
             health: healthInfo.health,
             unhealthy_components: healthInfo.unhealthy_components,
             metrics: {
-                total_events: snapshot.totalEvents[id] ?? 0,
+                total_events: datasourceRef ? (snapshot.totalEvents[datasourceRef] ?? 0) : 0,
                 events_today: snapshot.eventsToday[id] ?? 0,
                 events_yesterday: snapshot.eventsYesterday[id] ?? 0,
                 failed_today: snapshot.failedToday[id] ?? 0,

@@ -24,6 +24,9 @@
     "request": {
       "type": "object",
       "properties": {
+        "include_metrics": {
+          "type": "boolean"
+        },
         "filters": {
           "type": "object",
           "properties": {
