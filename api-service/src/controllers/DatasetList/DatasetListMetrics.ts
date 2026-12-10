@@ -157,7 +157,7 @@ export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[])
         executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count"),
         getDruidDatasourceSizes(),
         masterDatasetSizeService.getMasterDatasetSizes(datasets),
-        Promise.all(datasets.map((d) => getDatasetHealthSummary(d).then((h) => ({ dataset_id: d.dataset_id, ...h }))))
+        Promise.all(datasets.filter((d) => d.status === "Live").map((d) => getDatasetHealthSummary(d).then((h) => ({ dataset_id: d.dataset_id, ...h }))))
     ]);
 
     const healthMap = _.keyBy(healthResults, "dataset_id");
