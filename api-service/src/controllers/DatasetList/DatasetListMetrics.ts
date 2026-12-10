@@ -140,7 +140,7 @@ export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[])
     const startOfToday = now.toISOString();
     const startOfYesterday = now.subtract(1, "day").toISOString();
     const endOfToday = now.add(1, "day").toISOString();
-    const allTimeStart = "2000-01-01T00:00:00Z";
+    const allTimeStart = now.subtract(30, "day").toISOString();
 
     const [
         totalEventsMap,
