@@ -12,7 +12,7 @@ import { obsrvError } from "../../types/ObsrvError";
 export const apiId = "api.data.out";
 export const query_data = { "data": {} };
 
-const dataOutSql = async (req: Request, res: Response, msgid: string, requestBody: any) => {
+const dataOutSql = async (req: Request, res: Response, msgid: string, _requestBody: any) => {
     await buildSqlQuery(req, _.get(req, "body.query"));
     setQueryLimits(req.body);
     const cappedQuery = _.get(req, "body.query");

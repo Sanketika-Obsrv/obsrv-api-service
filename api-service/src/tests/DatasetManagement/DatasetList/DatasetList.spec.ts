@@ -9,6 +9,7 @@ import { apiId } from "../../../controllers/DatasetList/DatasetList";
 import { TestInputsForDatasetList } from "./Fixtures";
 import { Dataset } from "../../../models/Dataset";
 import { DatasetDraft } from "../../../models/DatasetDraft";
+import * as DatasetListMetrics from "../../../controllers/DatasetList/DatasetListMetrics";
 
 chai.use(spies);
 chai.should();
@@ -17,6 +18,11 @@ chai.use(chaiHttp);
 const msgid = "4a7f14c3-d61e-4d4f-be78-181834eeff6d"
 
 describe("DATASET LIST API", () => {
+
+    // These cases cover filtering and response shape; metrics enrichment would call Druid and the health services.
+    beforeEach(() => {
+        chai.spy.on(DatasetListMetrics, "enrichDatasetsWithMetrics", (datasets: any) => Promise.resolve(datasets));
+    });
 
     afterEach(() => {
         chai.spy.restore();
