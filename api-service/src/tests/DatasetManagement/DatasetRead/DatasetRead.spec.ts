@@ -437,4 +437,18 @@ describe("DATASET READ API", () => {
             });
     });
 
+
+    it("Dataset read failure: When the fields list repeats valid fields beyond the allowed length", (done) => {
+        const fields = _.join(_.times(500, () => "name"), ",")
+        chai
+            .request(app)
+            .get(`/v2/datasets/read/sb-telemetry?fields=${fields}`)
+            .end((err, res) => {
+                res.should.have.status(httpStatus.BAD_REQUEST);
+                res.body.params.status.should.be.eq("FAILED")
+                res.body.error.message.should.be.eq("Fields list length exceeds the allowed limit")
+                res.body.error.code.should.be.eq("DATASET_INVALID_FIELDS")
+                done();
+            });
+    });
 })
