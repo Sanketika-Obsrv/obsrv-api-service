@@ -159,6 +159,7 @@ export const config = {
     "cache_ttl_ms": intFromEnv(process.env.dataset_list_cache_ttl_ms, 30000),
     "deadline_ms": intFromEnv(process.env.dataset_list_deadline_ms, 20000),
     "prometheus_concurrency": intFromEnv(process.env.dataset_list_prometheus_concurrency, 5),
+    "datasource_count_concurrency": intFromEnv(process.env.dataset_list_datasource_count_concurrency, 5),
     "max_metrics_ids": intFromEnv(process.env.dataset_list_max_metrics_ids, 50)
   }
 }
