@@ -3,6 +3,7 @@ export default {
     "updateDataset": "dataset:update",
     "readDataset": "dataset:read",
     "listDatasets": "dataset:list",
+    "listDatasetMetrics": "dataset:list:metrics",
     "createDatasource": "datasource:create",
     "updateDatasource": "datasource:update",
     "getDatasource": "datasource:get",

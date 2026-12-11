@@ -22,13 +22,15 @@ export const executeNativeQuery = async (payload: any, timeout?: number, signal?
     return queryResult;
 }
 
-export const executeSqlQuery = async (payload: any) => {
+export const executeSqlQuery = async (payload: any, timeout?: number, signal?: AbortSignal) => {
     const queryResult = await axios.post(sqlQueryEndpoint, payload,
         {
             auth: {
                 username: druidUsername,
                 password: druidPassword,
             },
+            timeout,
+            signal
         }
     )
     return queryResult;

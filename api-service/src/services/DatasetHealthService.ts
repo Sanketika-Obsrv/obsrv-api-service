@@ -119,10 +119,12 @@ type ProcessingComponent = { type: string, count?: number, status: string }
 
 const getProcessingComponents = async (datasetId: string, count: number, countHealth: string, avgCount: number, avgHealth: string, threshold: any, signal?: AbortSignal): Promise<ProcessingComponent[]> => {
   const speedHealth = avgHealth == HealthStatus.Healthy && avgCount > threshold?.avgProcessingSpeedInSec ? HealthStatus.UnHealthy : avgHealth
-  const failure = await queryMetrics(datasetId, prometheusQueries.validationFailure, signal)
-  const dedupFailure = await queryMetrics(datasetId, prometheusQueries.dedupFailure, signal)
-  const denormFailure = await queryMetrics(datasetId, prometheusQueries.denormFailure, signal)
-  const transformFailure = await queryMetrics(datasetId, prometheusQueries.transformationFailure, signal)
+  const [failure, dedupFailure, denormFailure, transformFailure] = await Promise.all([
+    queryMetrics(datasetId, prometheusQueries.validationFailure, signal),
+    queryMetrics(datasetId, prometheusQueries.dedupFailure, signal),
+    queryMetrics(datasetId, prometheusQueries.denormFailure, signal),
+    queryMetrics(datasetId, prometheusQueries.transformationFailure, signal)
+  ])
   return [
     { "type": "eventsProcessedCount", "count": count, "status": countHealth },
     { "type": "avgProcessingSpeedInSec", "count": avgCount, "status": speedHealth },
@@ -542,13 +544,14 @@ export const getProcessingHealthForDatasets = async (
 ): Promise<{ results: Record<string, DatasetProcessingHealth>, complete: boolean }> => {
   const { concurrency, statsTimeout, signal } = options
   const threshold = await SystemConfig.getThresholds("processing")
-  let stats: Record<string, { count: number, processing_time: number }> | undefined
+  let stats: Record<string, { count: number, processing_time: number }>
   try {
     stats = await getProcessingStatsToday(_.uniq(_.map(datasets, "dataset_id")), statsTimeout, signal)
   } catch (error) {
-    if (!signal?.aborted) logger.error(error)
+    // Without today's stats no dataset's processing health is known; report none rather than all UnHealthy.
+    logger.warn({ message: "Processing stats query failed, processing health unavailable", aborted: !!signal?.aborted, error })
+    return { results: {}, complete: false }
   }
-  const statsHealth = stats ? HealthStatus.Healthy : HealthStatus.UnHealthy
   const results: Record<string, DatasetProcessingHealth> = {}
   await mapWithConcurrency(datasets, concurrency, async (dataset) => {
     const datasetId = _.get(dataset, "dataset_id")
@@ -556,7 +559,7 @@ export const getProcessingHealthForDatasets = async (
     const row = _.get(stats, `${datasetId}|${isMasterDataset ? "MasterDataProcessorJob" : "DruidRouterJob"}`)
     const count = row ? row.count : 0
     const avgCount = row && row.count > 0 ? row.processing_time / row.count / 1000 : 0
-    const components = await getProcessingComponents(datasetId, count, statsHealth, avgCount, statsHealth, threshold, signal)
+    const components = await getProcessingComponents(datasetId, count, HealthStatus.Healthy, avgCount, HealthStatus.Healthy, threshold, signal)
     // Calls cut off by the abort report UnHealthy, so a dataset that was interrupted is left out.
     if (signal?.aborted) return
     results[datasetId] = { components, status: overallStatus(components) }

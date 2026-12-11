@@ -1,8 +1,8 @@
 import _ from "lodash";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
-import { executeNativeQuery, getDatasourceListWithSizeFromDruid } from "../../connections/druidConnection";
-import { DatasetProcessingHealth, getInfraHealth, getProcessingHealthForDatasets, mapWithConcurrency } from "../../services/DatasetHealthService";
+import { executeNativeQuery, executeSqlQuery, getDatasourceListWithSizeFromDruid } from "../../connections/druidConnection";
+import { DatasetProcessingHealth, getInfraHealth, getProcessingHealthForDatasets } from "../../services/DatasetHealthService";
 import { DatasetStatus, DatasetType, HealthStatus } from "../../types/DatasetModels";
 import { config } from "../../configs/Config";
 import logger from "../../logger";
@@ -120,26 +120,27 @@ const getDruidDatasourceSizes = async (): Promise<CountsById | null> => {
     }
 };
 
-const ALL_TIME_INTERVAL = "1000-01-01T00:00:00.000Z/3000-01-01T00:00:00.000Z";
 const ABORT_GRACE_MS = 1000;
 
+// Row counts come from segment metadata (sys.segments), so one query covers every datasource without scanning data.
+const datasourceRowCountsQuery = (datasourceRefs: string[]) => ({
+    query: `SELECT "datasource", SUM("num_rows") AS "event_count" FROM sys.segments
+        WHERE (("is_published" = 1 AND "is_overshadowed" = 0) OR "is_realtime" = 1) AND "datasource" IN (${_.map(datasourceRefs, () => "?").join(", ")})
+        GROUP BY "datasource"`,
+    parameters: _.map(datasourceRefs, (value) => ({ type: "VARCHAR", value }))
+});
+
 const getDatasourceEventCounts = async (datasourceRefs: string[], signal: AbortSignal): Promise<{ results: CountsById; complete: boolean }> => {
-    const results: CountsById = {};
-    await mapWithConcurrency(datasourceRefs, listConfig.datasource_count_concurrency, async (datasourceRef) => {
-        try {
-            const result = await executeNativeQuery({
-                queryType: "timeseries",
-                dataSource: datasourceRef,
-                intervals: [ALL_TIME_INTERVAL],
-                granularity: "all",
-                aggregations: [{ type: "count", name: "event_count" }]
-            }, listConfig.deadline_ms, signal);
-            results[datasourceRef] = _.get(result, ["data", 0, "result", "event_count"], 0) || 0;
-        } catch (err) {
-            if (!signal.aborted) logger.warn({ message: `Failed to count events for datasource ${datasourceRef}`, err });
-        }
-    }, () => signal.aborted);
-    return { results, complete: _.size(results) === datasourceRefs.length };
+    if (_.isEmpty(datasourceRefs)) return { results: {}, complete: true };
+    try {
+        const response = await executeSqlQuery(datasourceRowCountsQuery(datasourceRefs), listConfig.deadline_ms, signal);
+        const counts = _.mapValues(_.keyBy(_.get(response, "data", []), "datasource"), (row: any) => _.toNumber(row.event_count) || 0);
+        // A datasource with no segments yet has no row in sys.segments; it has 0 events.
+        return { results: _.fromPairs(_.map(datasourceRefs, (ref) => [ref, counts[ref] ?? 0])), complete: true };
+    } catch (err) {
+        logger.warn({ message: "Failed to count datasource rows from sys.segments, volume will be unavailable", aborted: signal.aborted, err });
+        return { results: {}, complete: false };
+    }
 };
 
 const withDeadline = <T>(promise: Promise<T>, fallback: T, label: string, timeoutMs: number = listConfig.deadline_ms): Promise<T> => {
@@ -167,7 +168,8 @@ const cachedFor = <K, T>(cache: Map<K, CacheEntry<T>>, key: K, load: () => Promi
     if (cached && cached.expiresAt > Date.now()) return cached.value;
     const value = load();
     cache.set(key, { expiresAt: Date.now() + listConfig.cache_ttl_ms, value });
-    value.then((result) => { if (!isUsable(result)) cache.delete(key); }, () => cache.delete(key));
+    const evict = () => { if (cache.get(key)?.value === value) cache.delete(key); };
+    value.then((result) => { if (!isUsable(result)) evict(); }, evict);
     return value;
 };
 
@@ -189,11 +191,16 @@ const buildHealthSummaries = (
     return _.fromPairs(_.map(datasets, (dataset) => {
         const datasetId = dataset.dataset_id;
         const processingHealth = processing[datasetId];
-        if (!infra || !processingHealth) {
+        if (!infra) {
             return [datasetId, { health: null, unhealthy_components: [] }];
         }
         const isMasterDataset = dataset.type === DatasetType.master;
         const infraComponents = isMasterDataset ? infra.components : _.reject(infra.components, { type: "redis" });
+        if (!processingHealth) {
+            // Processing unknown: an infra outage still makes the dataset UnHealthy, otherwise its health is unknown.
+            const unhealthyInfra = unhealthyTypes(infraComponents);
+            return [datasetId, unhealthyInfra.length ? { health: HealthStatus.UnHealthy, unhealthy_components: unhealthyInfra } : { health: null, unhealthy_components: [] }];
+        }
         const flink = _.find(infra.components, { type: "flink" });
         const components = [...infraComponents, { type: "pipeline", status: _.get(flink, "status", HealthStatus.UnHealthy) }, ...processingHealth.components];
         const unhealthy = unhealthyTypes(components);
@@ -216,9 +223,11 @@ const computeSnapshot = async (datasets: Record<string, any>[]): Promise<Metrics
     const controller = new AbortController();
     const signal = controller.signal;
     const timer = setTimeout(() => controller.abort(), listConfig.deadline_ms);
+    // Backstop for work that ignores the abort (e.g. the Postgres thresholds lookup in processing health).
+    const backstopMs = listConfig.deadline_ms + Math.min(ABORT_GRACE_MS, listConfig.deadline_ms);
     try {
         const [volume, eventsToday, eventsYesterday, failedToday, druidSizes, infra, processing] = await Promise.all([
-            getDatasourceEventCounts(datasourceRefs, signal),
+            withDeadline(getDatasourceEventCounts(datasourceRefs, signal), { results: {}, complete: false }, "volume", backstopMs),
             executeBatchQuery(batchTotalEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "total_events_count", signal),
             executeBatchQuery(batchTotalEventsQuery(`${startOfYesterday}/${startOfToday}`, datasetIds), "total_events_count", signal),
             executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count", signal),
@@ -229,8 +238,7 @@ const computeSnapshot = async (datasets: Record<string, any>[]): Promise<Metrics
                     getProcessingHealthForDatasets(liveDatasets, { concurrency: listConfig.prometheus_concurrency, statsTimeout: Math.floor(listConfig.deadline_ms / 2), signal }),
                     { results: {}, complete: false },
                     "processing health",
-                    // Backstop only: the thresholds lookup reads Postgres and cannot be aborted.
-                    listConfig.deadline_ms + Math.min(ABORT_GRACE_MS, listConfig.deadline_ms)
+                    backstopMs
                 )
                 : Promise.resolve({ results: {}, complete: true })
         ]);
