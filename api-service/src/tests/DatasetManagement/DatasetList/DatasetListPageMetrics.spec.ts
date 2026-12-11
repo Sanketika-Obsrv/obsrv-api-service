@@ -42,7 +42,7 @@ describe("DATASET LIST PAGE METRICS API", () => {
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", (datasets: any[]) => {
             healthChecked.push(..._.map(datasets, "dataset_id"));
-            return Promise.resolve(_.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [] }])));
+            return Promise.resolve({ results: _.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [] }])), complete: true });
         });
     });
 

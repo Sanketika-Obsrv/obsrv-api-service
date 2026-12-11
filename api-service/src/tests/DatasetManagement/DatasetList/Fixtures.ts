@@ -95,7 +95,7 @@ export const TestInputsForDatasetList = {
     LIVE_ENRICHMENT: {
         "health": "Healthy",
         "unhealthy_components": [],
-        "metrics": { "total_events": 0, "events_today": 0, "events_yesterday": 0, "failed_today": 0, "storage_size_bytes": 0 }
+        "metrics": { "total_events": null, "events_today": 0, "events_yesterday": 0, "failed_today": 0, "storage_size_bytes": null }
     },
     HEALTHY_INFRA: {
         "status": "Healthy",
