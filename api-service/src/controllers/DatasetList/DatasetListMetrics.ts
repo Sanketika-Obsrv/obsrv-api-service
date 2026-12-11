@@ -2,8 +2,9 @@ import _ from "lodash";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import { executeNativeQuery, getDatasourceListWithSizeFromDruid } from "../../connections/druidConnection";
-import { getDatasetHealth } from "../../services/DatasetHealthService";
-import { HealthStatus } from "../../types/DatasetModels";
+import { DatasetProcessingHealth, getInfraHealth, getProcessingHealthForDatasets, mapWithConcurrency } from "../../services/DatasetHealthService";
+import { DatasetStatus, DatasetType, HealthStatus } from "../../types/DatasetModels";
+import { config } from "../../configs/Config";
 import logger from "../../logger";
 
 dayjs.extend(utc);
@@ -64,33 +65,47 @@ const batchFailedEventsQuery = (intervals: string, datasetIds: string[]) => ({
     ]
 });
 
+const listConfig = config.dataset_list_config;
+
+type HealthSummary = { health: string | null; unhealthy_components: string[] };
+type CountsById = Record<string, number>;
+
+type MetricsSnapshot = {
+    totalEvents: CountsById; // keyed by datasource_ref, only datasources whose count finished
+    eventsToday: CountsById | null;
+    eventsYesterday: CountsById | null;
+    failedToday: CountsById | null;
+    druidSizes: CountsById | null;
+    health: Record<string, HealthSummary>;
+};
+
 /**
  * Execute a batch Druid query and return a map of dataset_id -> count.
- * Returns {} on failure so callers can gracefully fall back to 0.
+ * Returns null on failure so callers can show the metric as unavailable.
  */
-const executeBatchQuery = async (query: object, countField: string): Promise<Record<string, number>> => {
+const executeBatchQuery = async (query: object, countField: string, signal: AbortSignal): Promise<CountsById | null> => {
     try {
-        const result = await executeNativeQuery(query);
+        const result = await executeNativeQuery(query, listConfig.deadline_ms, signal);
         const rows: any[] = _.get(result, "data", []);
         return _.reduce(rows, (acc, row) => {
             const datasetId: string = _.get(row, "event.ctx_dataset") || _.get(row, "ctx_dataset");
             const count: number = _.get(row, `event.${countField}`) ?? _.get(row, countField) ?? 0;
             if (datasetId) acc[datasetId] = count;
             return acc;
-        }, {} as Record<string, number>);
+        }, {} as CountsById);
     } catch (err) {
-        logger.warn({ message: "Batch Druid query failed, metrics will be 0", err });
-        return {};
+        logger.warn({ message: "Batch Druid query failed, metric will be unavailable", aborted: signal.aborted, err });
+        return null;
     }
 };
 
 /**
  * Fetch Druid datasource sizes keyed by datasource_ref (exact Druid name).
- * Returns a map of datasource_ref -> size_in_bytes.
+ * Returns a map of datasource_ref -> size_in_bytes, or null if the coordinator call failed.
  */
-const getDruidDatasourceSizes = async (): Promise<Record<string, number>> => {
+const getDruidDatasourceSizes = async (): Promise<CountsById | null> => {
     try {
-        const result = await getDatasourceListWithSizeFromDruid();
+        const result = await getDatasourceListWithSizeFromDruid(listConfig.deadline_ms);
         const datasources: any[] = _.get(result, "data", []);
         return _.reduce(datasources, (acc, ds: any) => {
             if (ds && ds.name) {
@@ -98,82 +113,206 @@ const getDruidDatasourceSizes = async (): Promise<Record<string, number>> => {
                 acc[ds.name] = (acc[ds.name] || 0) + size;
             }
             return acc;
-        }, {} as Record<string, number>);
+        }, {} as CountsById);
     } catch (err) {
         logger.warn({ message: "Failed to fetch Druid datasource sizes", err });
-        return {};
+        return null;
     }
 };
 
-/**
- * Run a health check for a single Live dataset, returning { status, unhealthy_components }.
- * Never throws — returns UnHealthy on error.
- */
-const getDatasetHealthSummary = async (dataset: Record<string, any>): Promise<{ health: string; unhealthy_components: string[] }> => {
-    try {
-        const result = await getDatasetHealth(["infra", "processing"], dataset);
-        const unhealthy = _.compact(
-            _.flatMap(_.get(result, "details", []), (detail: any) =>
-                _.map(
-                    _.filter(detail.components, (c: any) => c.status === HealthStatus.UnHealthy),
-                    (c: any) => c.type
-                )
-            )
-        );
-        return { health: result.status, unhealthy_components: unhealthy };
-    } catch (err) {
-        logger.warn({ message: `Health check failed for dataset ${dataset.dataset_id}`, err });
-        return { health: HealthStatus.UnHealthy, unhealthy_components: [] };
-    }
+const ALL_TIME_INTERVAL = "1000-01-01T00:00:00.000Z/3000-01-01T00:00:00.000Z";
+const ABORT_GRACE_MS = 1000;
+
+const getDatasourceEventCounts = async (datasourceRefs: string[], signal: AbortSignal): Promise<{ results: CountsById; complete: boolean }> => {
+    const results: CountsById = {};
+    await mapWithConcurrency(datasourceRefs, listConfig.datasource_count_concurrency, async (datasourceRef) => {
+        try {
+            const result = await executeNativeQuery({
+                queryType: "timeseries",
+                dataSource: datasourceRef,
+                intervals: [ALL_TIME_INTERVAL],
+                granularity: "all",
+                aggregations: [{ type: "count", name: "event_count" }]
+            }, listConfig.deadline_ms, signal);
+            results[datasourceRef] = _.get(result, ["data", 0, "result", "event_count"], 0) || 0;
+        } catch (err) {
+            if (!signal.aborted) logger.warn({ message: `Failed to count events for datasource ${datasourceRef}`, err });
+        }
+    }, () => signal.aborted);
+    return { results, complete: _.size(results) === datasourceRefs.length };
 };
 
-/**
- * Enrich a list of Live datasets with parallel health + batch Druid metrics.
- * Non-Live datasets receive null metrics.
- */
-export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[]): Promise<Record<string, any>[]> => {
-    if (datasets.length === 0) return [];
+const withDeadline = <T>(promise: Promise<T>, fallback: T, label: string, timeoutMs: number = listConfig.deadline_ms): Promise<T> => {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<T>((resolve) => {
+        timer = setTimeout(() => {
+            logger.warn({ message: `Dataset list: ${label} exceeded ${timeoutMs}ms, returning without it` });
+            resolve(fallback);
+        }, timeoutMs);
+    });
+    const guarded = promise.catch((err) => {
+        logger.warn({ message: `Dataset list: ${label} failed`, err });
+        return fallback;
+    });
+    return Promise.race([guarded, deadline]).then((result) => {
+        clearTimeout(timer);
+        return result;
+    });
+};
 
-    const datasetIds = datasets.map((d) => d.dataset_id);
+type CacheEntry<T> = { expiresAt: number; value: Promise<T> };
+
+const cachedFor = <K, T>(cache: Map<K, CacheEntry<T>>, key: K, load: () => Promise<T>, isUsable: (value: T) => boolean): Promise<T> => {
+    const cached = cache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    const value = load();
+    cache.set(key, { expiresAt: Date.now() + listConfig.cache_ttl_ms, value });
+    value.then((result) => { if (!isUsable(result)) cache.delete(key); }, () => cache.delete(key));
+    return value;
+};
+
+type InfraHealth = { components: any[]; status: string };
+const infraHealthCache = new Map<boolean, CacheEntry<InfraHealth>>();
+const druidSizesCache = new Map<string, CacheEntry<CountsById | null>>();
+
+const getCachedInfraHealth = (includeRedis: boolean) => cachedFor(infraHealthCache, includeRedis, () => getInfraHealth(includeRedis), () => true);
+const getCachedDruidSizes = () => cachedFor(druidSizesCache, "all", getDruidDatasourceSizes, (sizes) => sizes !== null);
+
+const unhealthyTypes = (components: any[]): string[] =>
+    _.map(_.filter(components, (component: any) => component.status === HealthStatus.UnHealthy), "type");
+
+const buildHealthSummaries = (
+    datasets: Record<string, any>[],
+    infra: InfraHealth | null,
+    processing: Record<string, DatasetProcessingHealth>
+): Record<string, HealthSummary> => {
+    return _.fromPairs(_.map(datasets, (dataset) => {
+        const datasetId = dataset.dataset_id;
+        const processingHealth = processing[datasetId];
+        if (!infra || !processingHealth) {
+            return [datasetId, { health: null, unhealthy_components: [] }];
+        }
+        const isMasterDataset = dataset.type === DatasetType.master;
+        const infraComponents = isMasterDataset ? infra.components : _.reject(infra.components, { type: "redis" });
+        const flink = _.find(infra.components, { type: "flink" });
+        const components = [...infraComponents, { type: "pipeline", status: _.get(flink, "status", HealthStatus.UnHealthy) }, ...processingHealth.components];
+        const unhealthy = unhealthyTypes(components);
+        return [datasetId, { health: unhealthy.length ? HealthStatus.UnHealthy : HealthStatus.Healthy, unhealthy_components: unhealthy }];
+    }));
+};
+
+const computeSnapshot = async (datasets: Record<string, any>[]): Promise<MetricsSnapshot> => {
+    const startedAt = Date.now();
+    const uniqueDatasets = _.uniqBy(datasets, "dataset_id");
+    const datasetIds = _.map(uniqueDatasets, "dataset_id");
+    const liveDatasets = _.filter(uniqueDatasets, (dataset) => dataset.status === DatasetStatus.Live);
     const now = dayjs.utc().startOf("day");
     const startOfToday = now.toISOString();
     const startOfYesterday = now.subtract(1, "day").toISOString();
     const endOfToday = now.add(1, "day").toISOString();
-    const allTimeStart = "2000-01-01T00:00:00Z";
+    const datasourceRefs = _.uniq(_.compact(_.map(datasets, "datasource_ref")));
+    const hasMasterDataset = _.some(liveDatasets, (dataset) => dataset.type === DatasetType.master);
 
-    const [
-        totalEventsMap,
-        eventsTodayMap,
-        eventsYesterdayMap,
-        failedTodayMap,
-        druidSizes,
-        healthResults
-    ] = await Promise.all([
-        executeBatchQuery(batchTotalEventsQuery(`${allTimeStart}/${endOfToday}`, datasetIds), "total_events_count"),
-        executeBatchQuery(batchTotalEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "total_events_count"),
-        executeBatchQuery(batchTotalEventsQuery(`${startOfYesterday}/${startOfToday}`, datasetIds), "total_events_count"),
-        executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count"),
-        getDruidDatasourceSizes(),
-        Promise.all(datasets.map((d) => getDatasetHealthSummary(d).then((h) => ({ dataset_id: d.dataset_id, ...h }))))
-    ]);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const timer = setTimeout(() => controller.abort(), listConfig.deadline_ms);
+    try {
+        const [volume, eventsToday, eventsYesterday, failedToday, druidSizes, infra, processing] = await Promise.all([
+            getDatasourceEventCounts(datasourceRefs, signal),
+            executeBatchQuery(batchTotalEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "total_events_count", signal),
+            executeBatchQuery(batchTotalEventsQuery(`${startOfYesterday}/${startOfToday}`, datasetIds), "total_events_count", signal),
+            executeBatchQuery(batchFailedEventsQuery(`${startOfToday}/${endOfToday}`, datasetIds), "failed_events_count", signal),
+            withDeadline(getCachedDruidSizes(), null, "datasource sizes"),
+            liveDatasets.length ? withDeadline(getCachedInfraHealth(hasMasterDataset), null, "infra health") : Promise.resolve(null),
+            liveDatasets.length
+                ? withDeadline(
+                    getProcessingHealthForDatasets(liveDatasets, { concurrency: listConfig.prometheus_concurrency, statsTimeout: Math.floor(listConfig.deadline_ms / 2), signal }),
+                    { results: {}, complete: false },
+                    "processing health",
+                    // Backstop only: the thresholds lookup reads Postgres and cannot be aborted.
+                    listConfig.deadline_ms + Math.min(ABORT_GRACE_MS, listConfig.deadline_ms)
+                )
+                : Promise.resolve({ results: {}, complete: true })
+        ]);
+        logger.info({
+            message: "Dataset list metrics computed", datasets: datasetIds.length, live_datasets: liveDatasets.length, duration_ms: Date.now() - startedAt,
+            deadline_reached: signal.aborted, volume_complete: volume.complete, health_complete: processing.complete, infra_health: !!infra
+        });
+        return { totalEvents: volume.results, eventsToday, eventsYesterday, failedToday, druidSizes, health: buildHealthSummaries(liveDatasets, infra, processing.results) };
+    } finally {
+        clearTimeout(timer);
+    }
+};
 
-    const healthMap = _.keyBy(healthResults, "dataset_id");
+const MAX_CACHED_SNAPSHOTS = 10;
+const cachedSnapshots = new Map<string, { expiresAt: number; snapshot: MetricsSnapshot }>();
+const inflightSnapshots = new Map<string, Promise<MetricsSnapshot>>();
+
+const cacheSnapshot = (key: string, snapshot: MetricsSnapshot) => {
+    const now = Date.now();
+    cachedSnapshots.forEach((entry, cachedKey) => {
+        if (entry.expiresAt <= now) cachedSnapshots.delete(cachedKey);
+    });
+    cachedSnapshots.delete(key);
+    cachedSnapshots.set(key, { expiresAt: now + listConfig.cache_ttl_ms, snapshot });
+    if (cachedSnapshots.size > MAX_CACHED_SNAPSHOTS) {
+        const oldestKey = cachedSnapshots.keys().next().value;
+        if (oldestKey !== undefined) cachedSnapshots.delete(oldestKey);
+    }
+};
+
+const getSnapshot = (datasets: Record<string, any>[]): Promise<MetricsSnapshot> => {
+    const key = _.sortBy(_.uniq(_.map(datasets, (dataset) => `${dataset.dataset_id}:${dataset.type}:${dataset.status}:${dataset.datasource_ref ?? ""}`))).join(",");
+    const cached = cachedSnapshots.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+        return Promise.resolve(cached.snapshot);
+    }
+    const inflight = inflightSnapshots.get(key);
+    if (inflight) return inflight;
+    const pending = computeSnapshot(datasets).then(
+        (snapshot) => {
+            cacheSnapshot(key, snapshot);
+            inflightSnapshots.delete(key);
+            return snapshot;
+        },
+        (err) => {
+            inflightSnapshots.delete(key);
+            throw err;
+        }
+    );
+    inflightSnapshots.set(key, pending);
+    return pending;
+};
+
+export const resetDatasetListMetricsCache = () => {
+    cachedSnapshots.clear();
+    inflightSnapshots.clear();
+    infraHealthCache.clear();
+    druidSizesCache.clear();
+};
+
+const countFor = (counts: CountsById | null, id: string): number | null => (counts ? (counts[id] ?? 0) : null);
+
+// Live datasets get health; Retired and Purged get metrics only. A metric that could not be fetched is null.
+export const enrichDatasetsWithMetrics = async (datasets: Record<string, any>[]): Promise<Record<string, any>[]> => {
+    if (datasets.length === 0) return [];
+
+    const snapshot = await getSnapshot(datasets);
 
     return datasets.map((dataset) => {
         const id = dataset.dataset_id;
         const datasourceRef: string | undefined = dataset.datasource_ref;
-        const healthInfo = healthMap[id] || { health: null, unhealthy_components: [] };
-
+        const healthInfo = (dataset.status === DatasetStatus.Live && snapshot.health[id]) || { health: null, unhealthy_components: [] };
         return {
             ...dataset,
             health: healthInfo.health,
             unhealthy_components: healthInfo.unhealthy_components,
             metrics: {
-                total_events: totalEventsMap[id] ?? 0,
-                events_today: eventsTodayMap[id] ?? 0,
-                events_yesterday: eventsYesterdayMap[id] ?? 0,
-                failed_today: failedTodayMap[id] ?? 0,
-                storage_size_bytes: datasourceRef ? (druidSizes[datasourceRef] ?? 0) : 0
+                total_events: datasourceRef && _.has(snapshot.totalEvents, datasourceRef) ? snapshot.totalEvents[datasourceRef] : null,
+                events_today: countFor(snapshot.eventsToday, id),
+                events_yesterday: countFor(snapshot.eventsYesterday, id),
+                failed_today: countFor(snapshot.failedToday, id),
+                storage_size_bytes: datasourceRef ? countFor(snapshot.druidSizes, datasourceRef) : null
             }
         };
     });

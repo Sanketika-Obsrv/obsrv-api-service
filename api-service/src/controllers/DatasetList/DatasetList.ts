@@ -49,7 +49,7 @@ const listDatasets = async (request: Record<string, any>): Promise<Record<string
         liveDatasetList = await attachLiveConnectors(liveDatasetList, connectorFilter);
         draftDatasetList = await attachDraftConnectors(draftDatasetList, connectorFilter);
     }
-    const enrichedLive = await enrichDatasetsWithMetrics(liveDatasetList);
+    const enrichedLive = _.get(request, "include_metrics") === false ? liveDatasetList : await enrichDatasetsWithMetrics(liveDatasetList);
     return _.compact(_.concat(enrichedLive, draftDatasetList));
 }
 

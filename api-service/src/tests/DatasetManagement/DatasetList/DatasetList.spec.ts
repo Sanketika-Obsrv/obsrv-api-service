@@ -9,7 +9,12 @@ import { apiId } from "../../../controllers/DatasetList/DatasetList";
 import { TestInputsForDatasetList } from "./Fixtures";
 import { Dataset } from "../../../models/Dataset";
 import { DatasetDraft } from "../../../models/DatasetDraft";
-import * as DatasetListMetrics from "../../../controllers/DatasetList/DatasetListMetrics";
+import * as druidConnection from "../../../connections/druidConnection";
+import * as healthService from "../../../services/DatasetHealthService";
+import { resetDatasetListMetricsCache } from "../../../controllers/DatasetList/DatasetListMetrics";
+import { userService } from "../../../services/UserService";
+import { config } from "../../../configs/Config";
+import { buildRbacToken, NO_ACCESS_ROLE } from "../../helpers/rbacTestHelper";
 
 chai.use(spies);
 chai.should();
@@ -19,13 +24,18 @@ const msgid = "4a7f14c3-d61e-4d4f-be78-181834eeff6d"
 
 describe("DATASET LIST API", () => {
 
-    // These cases cover filtering and response shape; metrics enrichment would call Druid and the health services.
     beforeEach(() => {
-        chai.spy.on(DatasetListMetrics, "enrichDatasetsWithMetrics", (datasets: any) => Promise.resolve(datasets));
+        resetDatasetListMetricsCache();
+        chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
+        chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => Promise.resolve({ data: [] }));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", (datasets: any[]) =>
+            Promise.resolve({ results: _.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [] }])), complete: true }));
     });
 
     afterEach(() => {
         chai.spy.restore();
+        config.is_RBAC_enabled = "false";
     });
 
     it("Dataset list success: When no filters are provided", (done) => {
@@ -48,7 +58,10 @@ describe("DATASET LIST API", () => {
                 res.body.result.count.should.be.eq(2)
                 res.body.params.msgid.should.be.eq(msgid)
                 const result = JSON.stringify(res.body.result.data)
-                const expectedResult = JSON.stringify(TestInputsForDatasetList.VALID_RESPONSE)
+                const expectedResult = JSON.stringify([
+                    { ...TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA, ...TestInputsForDatasetList.LIVE_ENRICHMENT },
+                    TestInputsForDatasetList.VALID_DRAFT_DATASET_SCHEMA
+                ])
                 result.should.be.eq(expectedResult)
                 done();
             });
@@ -100,7 +113,7 @@ describe("DATASET LIST API", () => {
                 res.body.result.count.should.be.eq(1)
                 res.body.params.msgid.should.be.eq(msgid)
                 const result = JSON.stringify(res.body.result.data)
-                const expectedResult = JSON.stringify([{ ...TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA}])
+                const expectedResult = JSON.stringify([{ ...TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA, ...TestInputsForDatasetList.LIVE_ENRICHMENT }])
                 result.should.be.eq(expectedResult)
                 done();
             });
@@ -122,4 +135,19 @@ describe("DATASET LIST API", () => {
             });
     });
 
-})
+    it("Dataset list failure: RBAC enabled and user lacks a valid role", (done) => {
+        config.is_RBAC_enabled = "true";
+        chai.spy.on(userService, "getUser", () => {
+            return Promise.resolve({ roles: [NO_ACCESS_ROLE] })
+        })
+        chai
+            .request(app)
+            .post("/v2/datasets/list")
+            .set("Authorization", `Bearer ${buildRbacToken()}`)
+            .send(TestInputsForDatasetList.REQUEST_WITHOUT_FILTERS)
+            .end((err, res) => {
+                res.should.have.status(httpStatus.FORBIDDEN);
+                done();
+            });
+    });
+});

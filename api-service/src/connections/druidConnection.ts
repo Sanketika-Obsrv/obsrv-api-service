@@ -8,13 +8,15 @@ const druidPassword = _.get(config, "query_api.druid.password");
 const nativeQueryEndpoint = `${druidHost}:${druidPort}${config.query_api.druid.native_query_path}`;
 const sqlQueryEndpoint = `${druidHost}:${druidPort}${config.query_api.druid.sql_query_path}`;
 
-export const executeNativeQuery = async (payload: any) => {
+export const executeNativeQuery = async (payload: any, timeout?: number, signal?: AbortSignal) => {
     const queryResult = await axios.post(nativeQueryEndpoint, payload,
         {
             auth: {
                 username: druidUsername,
                 password: druidPassword,
             },
+            timeout,
+            signal
         }
     )
     return queryResult;
@@ -42,12 +44,13 @@ export const getDatasourceListFromDruid = async () => {
     return existingDatasources;
 }
 
-export const getDatasourceListWithSizeFromDruid = async () => {
+export const getDatasourceListWithSizeFromDruid = async (timeout?: number) => {
     return axios.get(`${druidHost}:${druidPort}${config.query_api.druid.list_datasources_with_size_path}`, {
         auth: {
             username: druidUsername,
             password: druidPassword,
-        }
+        },
+        timeout
     });
 }
 

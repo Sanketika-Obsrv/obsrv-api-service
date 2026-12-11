@@ -1,15 +1,10 @@
 import { Sequelize } from "sequelize";
 import { connectionConfig } from "../configs/ConnectionsConfig"
 
-const { database, host, password, port, username } = connectionConfig.postgres
+const { database, host, password, port, username, pool } = connectionConfig.postgres
 
 export const sequelize = new Sequelize({
-    database, password, username: username, dialect: "postgres", host, port: +port, pool: {
-        max: 2,
-        min: 1,
-        acquire: 30000,
-        idle: 10000
-      }
+    database, password, username: username, dialect: "postgres", host, port: +port, pool
 })
 
  export const health = async () => {
