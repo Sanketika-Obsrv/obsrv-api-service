@@ -29,6 +29,7 @@ describe("DATASET LIST METRICS", () => {
     const originalConfig = { ...config.dataset_list_config };
     let druidPayloads: any[];
     let sqlPayloads: any[];
+    let failedCountCalls: any[][];
 
     beforeEach(() => {
         resetDatasetListMetricsCache();
@@ -44,6 +45,11 @@ describe("DATASET LIST METRICS", () => {
         });
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
             Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }, { name: "orders_druid", properties: { segments: { replicatedSize: 7 } } }] }));
+        failedCountCalls = [];
+        chai.spy.on(healthService, "getFailedEventsCount", (...args: any[]) => {
+            failedCountCalls.push(args);
+            return Promise.resolve(2);
+        });
     });
 
     afterEach(() => {
@@ -89,7 +95,8 @@ describe("DATASET LIST METRICS", () => {
 
         expect(infra).to.not.have.been.called();
         expect(processing).to.not.have.been.called();
-        expect(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events")).to.have.length(3);
+        expect(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events")).to.have.length(2);
+        expect(failedCountCalls).to.have.length(0);
         expect(sqlPayloads).to.have.length(1);
         expect(_.every(result, (row) => row.health === null && _.isObject(row.metrics))).to.be.true;
     });
@@ -194,6 +201,47 @@ describe("DATASET LIST METRICS", () => {
         expect(cached[0].metrics).to.include({ total_events: null });
     });
 
+    it("counts today's and yesterday's events as router-delivered events over Asia/Kolkata days, like the consoles", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        await enrichDatasetsWithMetrics([liveEvent]);
+
+        const dayQueries = _.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events");
+        expect(dayQueries).to.have.length(2);
+        _.forEach(dayQueries, (query) => {
+            expect(query.granularity).to.deep.equal({ type: "all", timeZone: "Asia/Kolkata" });
+            expect(query.filter.fields).to.deep.include.members([
+                { type: "selector", dimension: "ctx_module", value: "processing" },
+                { type: "selector", dimension: "ctx_pdata_pid", value: "router" },
+                { type: "selector", dimension: "error_code", value: null }
+            ]);
+            const [start, end] = query.intervals.intervals[0].split("/");
+            expect(start).to.match(/T00:00:00\+05:30$/);
+            expect(end).to.match(/T00:00:00\+05:30$/);
+        });
+    });
+
+    it("reads failed events today from Prometheus for Live datasets only, and returns null when that fails", async () => {
+        chai.spy.restore(healthService, "getFailedEventsCount");
+        const calls: any[][] = [];
+        chai.spy.on(healthService, "getFailedEventsCount", (...args: any[]) => {
+            calls.push(args);
+            return Promise.resolve(args[0] === "users" ? null : 7);
+        });
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveMaster, retired]);
+
+        expect(_.map(calls, (call) => [call[0], call[1]]).sort()).to.deep.equal([["orders", false], ["users", true]]);
+        expect(_.find(result, { dataset_id: "orders" })?.metrics).to.include({ failed_today: 7 });
+        expect(_.find(result, { dataset_id: "users" })?.metrics).to.include({ failed_today: null });
+        expect(_.find(result, { dataset_id: "old-orders" })?.metrics).to.include({ failed_today: null });
+        const endOfDay = calls[0][2];
+        expect(new Date(endOfDay * 1000).toISOString()).to.match(/T18:29:59\.000Z$/);
+    });
+
     it("shows redis health only for master datasets", async () => {
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve({
             status: "UnHealthy",
@@ -239,7 +287,7 @@ describe("DATASET LIST METRICS", () => {
 
         const result = await enrichDatasetsWithMetrics([liveEvent]);
 
-        expect(result[0].metrics).to.include({ events_today: null, events_yesterday: null, failed_today: null, storage_size_bytes: 100 });
+        expect(result[0].metrics).to.include({ events_today: null, events_yesterday: null, failed_today: 2, storage_size_bytes: 100 });
     });
 
     it("shares one computation between concurrent calls and caches it for repeat calls", async () => {
@@ -465,6 +513,37 @@ describe("PROCESSING HEALTH FOR DATASETS", () => {
 
         expect(Date.now() - startedAt).to.be.lessThan(450);
         expect(results.orders.components).to.have.length(6);
+    });
+});
+
+describe("FAILED EVENTS COUNT", () => {
+    afterEach(() => nock.cleanAll());
+
+    it("sums every stage's failure counters over the day, without the router counter for master datasets", async () => {
+        const queries: string[] = [];
+        nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query((query: any) => {
+            queries.push(query.query);
+            return query.time === "1765045799";
+        }).reply(200, { data: { result: [{ value: [1765045799, "12"] }] } });
+
+        const eventCount = await healthService.getFailedEventsCount("my-data.set", false, 1765045799);
+        const masterCount = await healthService.getFailedEventsCount("my-master", true, 1765045799);
+
+        expect(eventCount).to.equal(12);
+        expect(masterCount).to.equal(12);
+        expect(queries[0].split(" + ")).to.have.length(6);
+        expect(queries[0]).to.contain("flink_taskmanager_job_task_operator_PipelinePreprocessorJob_my_data_set_validator_failed_count[1d]");
+        expect(queries[0]).to.contain("DruidRouterJob_my_data_set_failed_event_count");
+        expect(queries[1].split(" + ")).to.have.length(5);
+        expect(queries[1]).to.not.contain("DruidRouterJob");
+    });
+
+    it("returns 0 when Prometheus has no series and null when the query fails", async () => {
+        nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
+        nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(500, {});
+
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(0);
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(null);
     });
 });
 

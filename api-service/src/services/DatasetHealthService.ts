@@ -71,6 +71,30 @@ const getDatasetIdForMetrics = (datasetId: string) => {
   return datasetId;
 }
 
+// Same definition as the consoles' "Events Failed (Today)": failures counted by every pipeline stage over the day
+// ending at `time`. Master datasets do not go through the router, so its counter is left out for them.
+const failedEventCounters = (isMasterDataset: boolean) => _.compact([
+  "PipelinePreprocessorJob_DATASETID_dedup_failed_count",
+  "PipelinePreprocessorJob_DATASETID_validator_failed_count",
+  "ExtractorJob_DATASETID_extractor_failed_count",
+  "ExtractorJob_DATASETID_extractor_duplicate_count",
+  "TransformerJob_DATASETID_transform_failed_count",
+  isMasterDataset ? undefined : "DruidRouterJob_DATASETID_failed_event_count"
+])
+
+export const getFailedEventsCount = async (datasetId: string, isMasterDataset: boolean, time: number, signal?: AbortSignal): Promise<number | null> => {
+  const metricId = getDatasetIdForMetrics(datasetId)
+  const query = _.map(failedEventCounters(isMasterDataset), (counter) =>
+    `sum(sum_over_time(flink_taskmanager_job_task_operator_${counter.replace("DATASETID", metricId)}[1d]))`).join(" + ")
+  try {
+    const { data } = await prometheusInstance.get("/api/v1/query", { params: { query, time }, timeout: healthCheckTimeout(), signal })
+    return _.toNumber(_.last(_.get(data, "data.result[0].value", [0]))) || 0
+  } catch (error) {
+    if (!signal?.aborted) logger.warn({ message: `Failed to read failed event counts for ${datasetId}`, error })
+    return null
+  }
+}
+
 const queryMetrics = async (datasetId: string, query: string, signal?: AbortSignal) => {
   const queryWithDatasetId = query.replace("DATASETID", getDatasetIdForMetrics(datasetId))
   try { 

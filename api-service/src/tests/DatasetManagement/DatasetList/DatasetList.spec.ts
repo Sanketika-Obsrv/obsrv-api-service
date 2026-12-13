@@ -29,6 +29,7 @@ describe("DATASET LIST API", () => {
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => Promise.resolve({ data: [] }));
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getFailedEventsCount", () => Promise.resolve(0));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", (datasets: any[]) =>
             Promise.resolve({ results: _.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [] }])), complete: true }));
     });

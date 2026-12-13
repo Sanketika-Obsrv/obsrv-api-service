@@ -40,6 +40,7 @@ describe("DATASET LIST PAGE METRICS API", () => {
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
             Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }, { name: "old_orders", properties: { segments: { replicatedSize: 7 } } }] }));
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getFailedEventsCount", () => Promise.resolve(0));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", (datasets: any[]) => {
             healthChecked.push(..._.map(datasets, "dataset_id"));
             return Promise.resolve({ results: _.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [] }])), complete: true });
