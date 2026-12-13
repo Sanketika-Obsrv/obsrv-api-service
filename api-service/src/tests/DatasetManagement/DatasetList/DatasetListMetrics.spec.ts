@@ -24,10 +24,6 @@ const purged = { dataset_id: "older-orders", type: "event", status: "Purged", da
 const healthyProcessing = (datasets: any[]) =>
     Promise.resolve({ results: _.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [{ type: "eventsProcessedCount", status: "Healthy" }] }])), complete: true });
 
-// Settles only when the request's signal is aborted, like axios does.
-const hangUntilAborted = (signal?: AbortSignal) => new Promise((_resolve, reject) => {
-    signal?.addEventListener("abort", () => reject(new Error("canceled")));
-});
 
 describe("DATASET LIST METRICS", () => {
     const originalConfig = { ...config.dataset_list_config };
@@ -95,7 +91,6 @@ describe("DATASET LIST METRICS", () => {
         expect(processing).to.not.have.been.called();
         expect(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events")).to.have.length(3);
         expect(sqlPayloads).to.have.length(1);
-        expect(_.map(sqlPayloads[0].parameters, "value").sort()).to.deep.equal(["old_orders", "older_orders"]);
         expect(_.every(result, (row) => row.health === null && _.isObject(row.metrics))).to.be.true;
     });
 
@@ -110,8 +105,7 @@ describe("DATASET LIST METRICS", () => {
         expect(sqlPayloads).to.have.length(1);
         expect(sqlPayloads[0].query).to.match(/FROM sys\.segments/);
         expect(sqlPayloads[0].query).to.match(/"is_overshadowed" = 0/);
-        expect(_.map(sqlPayloads[0].parameters, "value").sort()).to.deep.equal(["old_orders", "orders.1_day", "users_druid"]);
-        expect(_.every(sqlPayloads[0].parameters, { type: "VARCHAR" })).to.be.true;
+        expect(sqlPayloads[0].query).to.match(/GROUP BY "datasource"/);
         expect(_.filter(druidPayloads, (payload) => _.isString(payload.dataSource))).to.have.length(0);
         const systemEventIntervals = _.map(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events"), (payload) => payload.intervals.intervals[0]);
         expect(_.some(systemEventIntervals, (interval) => interval.startsWith("2000-01-01"))).to.be.false;
@@ -134,7 +128,6 @@ describe("DATASET LIST METRICS", () => {
         const result = await enrichDatasetsWithMetrics([lakehouseOnly]);
 
         expect(result[0].metrics).to.include({ total_events: null, storage_size_bytes: null });
-        expect(sqlPayloads).to.have.length(0);
     });
 
     it("returns null volume when the row count query fails, without failing the other metrics", async () => {
@@ -150,25 +143,41 @@ describe("DATASET LIST METRICS", () => {
         expect(result[0].metrics).to.include({ total_events: null, events_today: 9, storage_size_bytes: 100 });
     });
 
-    it("aborts the volume query at the deadline and returns null volume", async () => {
+    it("returns null volume when the row count query hangs past the deadline", async () => {
         config.dataset_list_config.deadline_ms = 50;
-        const signals: AbortSignal[] = [];
         chai.spy.restore(druidConnection, "executeSqlQuery");
-        chai.spy.on(druidConnection, "executeSqlQuery", (_payload: any, _timeout: number, signal: AbortSignal) => {
-            signals.push(signal);
-            return hangUntilAborted(signal);
-        });
+        chai.spy.on(druidConnection, "executeSqlQuery", () => new Promise(() => undefined));
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
 
+        const startedAt = Date.now();
         const result = await enrichDatasetsWithMetrics([liveEvent]);
 
+        expect(Date.now() - startedAt).to.be.lessThan(1000);
         expect(result[0].metrics).to.include({ total_events: null, storage_size_bytes: 100 });
-        expect(signals).to.have.length(1);
-        expect(signals[0].aborted).to.be.true;
     });
 
-    it("does not change a cached result when a query that ignored the abort resolves late", async () => {
+    it("shares one row count query across pages, but retries it after a failure", async () => {
+        chai.spy.restore(druidConnection, "executeSqlQuery");
+        let fail = true;
+        const rowCounts = chai.spy.on(druidConnection, "executeSqlQuery", () =>
+            fail ? Promise.reject(new Error("broker down")) : Promise.resolve({ data: [{ datasource: "orders.1_day", event_count: 1234 }] }));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const page = (index: number) => [{ dataset_id: `ds-${index}`, type: "event", status: "Live", datasource_ref: "orders.1_day" }];
+
+        const failed = await enrichDatasetsWithMetrics(page(1));
+        fail = false;
+        const second = await enrichDatasetsWithMetrics(page(2));
+        const third = await enrichDatasetsWithMetrics(page(3));
+
+        expect(failed[0].metrics).to.include({ total_events: null });
+        expect(second[0].metrics).to.include({ total_events: 1234 });
+        expect(third[0].metrics).to.include({ total_events: 1234 });
+        expect(rowCounts).to.have.been.called.twice;
+    });
+
+    it("does not change a cached result when the volume query resolves after the deadline", async () => {
         config.dataset_list_config.deadline_ms = 30;
         let resolveLate: (value: unknown) => void = () => undefined;
         chai.spy.restore(druidConnection, "executeSqlQuery");
