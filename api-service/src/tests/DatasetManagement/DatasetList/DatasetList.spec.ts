@@ -22,6 +22,20 @@ chai.use(chaiHttp);
 
 const msgid = "4a7f14c3-d61e-4d4f-be78-181834eeff6d"
 
+// Stub the network-bound metrics/health enrichment calls made by enrichDatasetsWithMetrics
+// so tests resolve deterministically without hitting Druid/health-check services.
+const stubMetricsEnrichmentDeps = () => {
+    chai.spy.on(druidConnection, "executeNativeQuery", () => {
+        return Promise.resolve({ data: [] })
+    })
+    chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => {
+        return Promise.resolve({ data: [] })
+    })
+    chai.spy.on(DatasetHealthService, "getDatasetHealth", () => {
+        return Promise.resolve({ status: "Healthy", details: [] })
+    })
+}
+
 describe("DATASET LIST API", () => {
 
     beforeEach(() => {
@@ -40,6 +54,7 @@ describe("DATASET LIST API", () => {
     });
 
     it("Dataset list success: When no filters are provided", (done) => {
+        stubMetricsEnrichmentDeps();
         chai.spy.on(Dataset, "findAll", () => {
             return Promise.resolve([TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA])
         })
@@ -95,6 +110,7 @@ describe("DATASET LIST API", () => {
     });
 
     it("Dataset list success: When type filter provided in request payload", (done) => {
+        stubMetricsEnrichmentDeps();
         chai.spy.on(Dataset, "findAll", () => {
             return Promise.resolve([TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA])
         })
