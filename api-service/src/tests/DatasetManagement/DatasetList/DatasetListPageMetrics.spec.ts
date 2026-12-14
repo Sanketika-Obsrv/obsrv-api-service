@@ -37,6 +37,7 @@ describe("DATASET LIST PAGE METRICS API", () => {
         resetDatasetListMetricsCache();
         healthChecked = [];
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
+        chai.spy.on(druidConnection, "executeSqlQuery", () => Promise.resolve({ data: [] }));
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
             Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }, { name: "old_orders", properties: { segments: { replicatedSize: 7 } } }] }));
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
@@ -143,6 +144,27 @@ describe("DATASET LIST API: include_metrics", () => {
             .end((err, res) => {
                 res.should.have.status(httpStatus.BAD_REQUEST);
                 res.body.error.code.should.be.eq("DATASET_LIST_INPUT_INVALID");
+                done();
+            });
+    });
+
+    it("returns one row for a dataset with two primary Druid datasources, with the latest datasource's volume and size", (done) => {
+        chai.spy.on(Dataset, "findAll", () => Promise.resolve([
+            { ...liveRow, "datasources.datasource": "orders-old", "datasources.datasource_ref": "orders.1_day", "datasources.updated_date": "2024-01-01T00:00:00.000Z" },
+            { ...liveRow, "datasources.datasource": "orders", "datasources.datasource_ref": "orders_events", "datasources.updated_date": "2024-06-01T00:00:00.000Z" }
+        ]));
+        chai.spy.restore(druidConnection, "executeSqlQuery");
+        chai.spy.on(druidConnection, "executeSqlQuery", () => Promise.resolve({ data: [{ datasource: "orders.1_day", event_count: 5 }, { datasource: "orders_events", event_count: 42 }] }));
+        chai.spy.restore(druidConnection, "getDatasourceListWithSizeFromDruid");
+        chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
+            Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }, { name: "orders_events", properties: { segments: { replicatedSize: 2048 } } }] }));
+        chai.request(app).post("/v2/datasets/list/metrics").send(metricsRequest(["orders"]))
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                expect(res.body.result.count).to.equal(1);
+                const row = res.body.result.data[0];
+                expect(row.datasource_ref).to.equal("orders_events");
+                expect(row.metrics).to.include({ total_events: 42, storage_size_bytes: 2048 });
                 done();
             });
     });

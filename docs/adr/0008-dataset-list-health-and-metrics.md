@@ -1,4 +1,4 @@
-# 0001: Dataset list health and metrics: deadlines, caching and per-datasource volume
+# 0008: Dataset list health and metrics: deadlines, caching and per-datasource volume
 
 - Status: Accepted
 - Date: 2026-12-11
