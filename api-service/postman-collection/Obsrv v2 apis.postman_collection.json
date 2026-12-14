@@ -2113,6 +2113,37 @@
 					]
 				},
 				{
+					"name": "Dataset list metrics",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n    \"id\": \"api.datasets.list.metrics\",\n    \"ver\": \"v2\",\n    \"ts\": \"2026-12-11T16:10:50+05:30\",\n    \"params\": {\n        \"msgid\": \"4a7f14c3-d61e-4d4f-be78-181834eeff6d\"\n    },\n    \"request\": {\n        \"dataset_ids\": [\n            \"telemetry-summary\"\n        ]\n    }\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "localhost:3000/v2/datasets/list/metrics",
+							"host": [
+								"localhost"
+							],
+							"port": "3000",
+							"path": [
+								"v2",
+								"datasets",
+								"list",
+								"metrics"
+							]
+						},
+						"description": "Health and metrics for the given dataset ids (up to dataset_list_max_metrics_ids), for loading the Datasets page one page at a time."
+					},
+					"response": []
+				},
+				{
 					"name": "Data schema generator",
 					"request": {
 						"method": "POST",

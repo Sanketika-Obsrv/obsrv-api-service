@@ -12,6 +12,8 @@ import { SystemConfig } from "./SystemConfig";
 import { datasetService } from "./DatasetService";
 const dateFormat = "YYYY-MM-DDT00:00:00+05:30"
 
+const healthCheckTimeout = () => config.health_check_timeout_ms
+
 const prometheusInstance = axios.create({ baseURL: config?.query_api?.prometheus?.url, headers: { "Content-Type": "application/json" } })
 
 const prometheusQueries = {
@@ -69,24 +71,63 @@ const getDatasetIdForMetrics = (datasetId: string) => {
   return datasetId;
 }
 
-const queryMetrics = async (datasetId: string, query: string) => {
+// Same definition as the consoles' "Events Failed (Today)": failures counted by every pipeline stage over the day
+// ending at `time`. Master datasets do not go through the router, so its counter is left out for them.
+const failedEventCounters = (isMasterDataset: boolean) => _.compact([
+  "PipelinePreprocessorJob_DATASETID_dedup_failed_count",
+  "PipelinePreprocessorJob_DATASETID_validator_failed_count",
+  "ExtractorJob_DATASETID_extractor_failed_count",
+  "ExtractorJob_DATASETID_extractor_duplicate_count",
+  "TransformerJob_DATASETID_transform_failed_count",
+  isMasterDataset ? undefined : "DruidRouterJob_DATASETID_failed_event_count"
+])
+
+export const getFailedEventsCount = async (datasetId: string, isMasterDataset: boolean, time: number, signal?: AbortSignal): Promise<number | null> => {
+  const metricId = getDatasetIdForMetrics(datasetId)
+  // Per-counter sums tagged and joined with `or`: missing counters add nothing and same-label counters don't collide.
+  const query = "sum(" + _.map(failedEventCounters(isMasterDataset), (counter) =>
+    `label_replace(sum(sum_over_time(flink_taskmanager_job_task_operator_${counter.replace("DATASETID", metricId)}[1d])), "counter", "${counter.replace("_DATASETID", "")}", "", "")`).join(" or ") + ")"
+  try {
+    const { data } = await prometheusInstance.get("/api/v1/query", { params: { query, time }, timeout: healthCheckTimeout(), signal })
+    const value = _.get(data, "data.result[0].value")
+    return value ? (_.toNumber(_.last(value)) || 0) : null
+  } catch (error) {
+    if (!signal?.aborted) logger.warn({ message: `Failed to read failed event counts for ${datasetId}`, error })
+    return null
+  }
+}
+
+const queryMetrics = async (datasetId: string, query: string, signal?: AbortSignal) => {
   const queryWithDatasetId = query.replace("DATASETID", getDatasetIdForMetrics(datasetId))
   try { 
-    const { data } = await prometheusInstance.get("/api/v1/query", { params: {query: queryWithDatasetId} })
+    const { data } = await prometheusInstance.get("/api/v1/query", { params: {query: queryWithDatasetId}, timeout: healthCheckTimeout(), signal })
     return { count: _.toInteger(_.get(data, "data.result[0].value[1]", "0")) || 0, health: HealthStatus.Healthy }
   } catch (error) {
-    logger.error(error)
+    if (!signal?.aborted) logger.error(error)
     return { count: 0, health: HealthStatus.UnHealthy }
   }
   
 }
 
+const unhealthyAfterTimeout = (check: Promise<HealthStatus>): Promise<HealthStatus> => {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<HealthStatus>((resolve) => {
+    timer = setTimeout(() => resolve(HealthStatus.UnHealthy), healthCheckTimeout())
+  })
+  return Promise.race([check, timeout]).then((status) => {
+    clearTimeout(timer)
+    return status
+  })
+}
+
 export const getInfraHealth = async (isMasterDataset: boolean): Promise<{ components: any, status: string }> => {
-  const postgres = await getPostgresStatus()
-  const druid = await getDruidHealthStatus()
-  const flink = await getFlinkHealthStatus()
-  const kafka = await getKafkaHealthStatus()
-  let redis = HealthStatus.Healthy
+  const [postgres, druid, flink, kafka, redis] = await Promise.all([
+    unhealthyAfterTimeout(getPostgresStatus()),
+    getDruidHealthStatus(),
+    getFlinkHealthStatus(),
+    unhealthyAfterTimeout(getKafkaHealthStatus()),
+    isMasterDataset ? unhealthyAfterTimeout(getRedisHealthStatus()) : Promise.resolve(HealthStatus.Healthy)
+  ])
   const components = [
     { "type": "postgres", "status": postgres },
     { "type": "kafka", "status": kafka },
@@ -94,12 +135,34 @@ export const getInfraHealth = async (isMasterDataset: boolean): Promise<{ compon
     { "type": "flink", "status": flink }
   ]
   if (isMasterDataset) {
-    redis = await getRedisHealthStatus()
     components.push({ "type": "redis", "status": redis })
   }
   const status = [postgres, redis, kafka, druid, flink].includes(HealthStatus.UnHealthy) ? HealthStatus.UnHealthy : HealthStatus.Healthy
   return { components, status };
 }
+
+type ProcessingComponent = { type: string, count?: number, status: string }
+
+const getProcessingComponents = async (datasetId: string, count: number, countHealth: string, avgCount: number, avgHealth: string, threshold: any, signal?: AbortSignal): Promise<ProcessingComponent[]> => {
+  const speedHealth = avgHealth == HealthStatus.Healthy && avgCount > threshold?.avgProcessingSpeedInSec ? HealthStatus.UnHealthy : avgHealth
+  const [failure, dedupFailure, denormFailure, transformFailure] = await Promise.all([
+    queryMetrics(datasetId, prometheusQueries.validationFailure, signal),
+    queryMetrics(datasetId, prometheusQueries.dedupFailure, signal),
+    queryMetrics(datasetId, prometheusQueries.denormFailure, signal),
+    queryMetrics(datasetId, prometheusQueries.transformationFailure, signal)
+  ])
+  return [
+    { "type": "eventsProcessedCount", "count": count, "status": countHealth },
+    { "type": "avgProcessingSpeedInSec", "count": avgCount, "status": speedHealth },
+    { "type": "validationFailuresCount", "count": failure.count, "status": getProcessingComponentHealth(failure, count, threshold?.validationFailuresCount) },
+    { "type": "dedupFailuresCount", "count": dedupFailure.count, "status": getProcessingComponentHealth(dedupFailure, count, threshold?.dedupFailuresCount) },
+    { "type": "denormFailureCount", "count": denormFailure.count, "status": getProcessingComponentHealth(denormFailure, count, threshold?.denormFailureCount) },
+    { "type": "transformFailureCount", "count": transformFailure.count, "status": getProcessingComponentHealth(transformFailure, count, threshold?.transformFailureCount) }
+  ]
+}
+
+const overallStatus = (components: { status: string }[]) =>
+  _.some(components, (component) => component.status == HealthStatus.UnHealthy) ? HealthStatus.UnHealthy : HealthStatus.Healthy
 
 export const getProcessingHealth = async (dataset: any): Promise<{ components: any, status: string }> => {
   const dataset_id = _.get(dataset, "dataset_id")
@@ -107,66 +170,12 @@ export const getProcessingHealth = async (dataset: any): Promise<{ components: a
   const flink = await getFlinkHealthStatus()
   const { count, health } = await getEventsProcessedToday(dataset_id, isMasterDataset)
   const processingDefaultThreshold = await SystemConfig.getThresholds("processing")
-  // eslint-disable-next-line prefer-const
-  let { count: avgCount, health: avgHealth } = await getAvgProcessingSpeedInSec(dataset_id, isMasterDataset)
-  if (avgHealth == HealthStatus.Healthy) {
-    if (avgCount > processingDefaultThreshold?.avgProcessingSpeedInSec) {
-      avgHealth = HealthStatus.UnHealthy
-    }
-  }
-  const failure = await queryMetrics(dataset_id, prometheusQueries.validationFailure)
-  failure.health = getProcessingComponentHealth(failure, count, processingDefaultThreshold?.validationFailuresCount)
-
-  const dedupFailure = await queryMetrics(dataset_id, prometheusQueries.dedupFailure)
-  dedupFailure.health = getProcessingComponentHealth(dedupFailure, count, processingDefaultThreshold?.dedupFailuresCount)
-
-  const denormFailure = await queryMetrics(dataset_id, prometheusQueries.denormFailure)
-  denormFailure.health = getProcessingComponentHealth(denormFailure, count, processingDefaultThreshold?.denormFailureCount)
-
-  const transformFailure = await queryMetrics(dataset_id, prometheusQueries.transformationFailure)
-  denormFailure.health = getProcessingComponentHealth(transformFailure, count, processingDefaultThreshold?.transformFailureCount)
-
+  const { count: avgCount, health: avgHealth } = await getAvgProcessingSpeedInSec(dataset_id, isMasterDataset)
   const components = [
-    {
-      "type": "pipeline",
-      "status": flink
-    },
-    {
-      "type": "eventsProcessedCount",
-      "count": count,
-      "status": health
-    },
-    {
-      "type": "avgProcessingSpeedInSec",
-      "count": avgCount,
-      "status": avgHealth
-    },
-    {
-      "type": "validationFailuresCount",
-      "count": failure?.count,
-      "status": failure?.health
-    },
-    {
-      "type": "dedupFailuresCount",
-      "count": dedupFailure?.count,
-      "status": dedupFailure?.health
-    },
-    {
-      "type": "denormFailureCount",
-      "count": denormFailure?.count,
-      "status": denormFailure?.health
-    },
-    {
-      "type": "transformFailureCount",
-      "count": transformFailure?.count,
-      "status": transformFailure?.health
-    }
+    { "type": "pipeline", "status": flink },
+    ...await getProcessingComponents(dataset_id, count, health, avgCount, avgHealth, processingDefaultThreshold)
   ]
-  const Healths = _.map(components, (component: any) => component?.status)
-
-  const status = _.includes(Healths, HealthStatus.UnHealthy) ? HealthStatus.UnHealthy : HealthStatus.Healthy;
-
-  return { components, status };
+  return { components, status: overallStatus(components) };
 }
 
 const getProcessingComponentHealth = (info: any, count: any, threshold: any) => {
@@ -298,18 +307,16 @@ const getPostgresStatus = async (): Promise<HealthStatus> => {
 }
 
 const connectToRedis = async (url: string) => {
-  return new Promise((resolve, reject) => {
-    createClient({
-      url
-    })
-    .on("error", (err: any) => {
-      reject(err)
-    })
-    .on("connect", () => {
-      resolve("connected")
-    })
-    .connect();
-  })
+  const client = createClient({ url, socket: { connectTimeout: healthCheckTimeout(), reconnectStrategy: false } })
+  client.on("error", (err: any) => logger.debug(err))
+  try {
+    await client.connect()
+    return "connected"
+  } finally {
+    if (client.isOpen) {
+      await client.quit().catch(() => client.disconnect().catch(() => undefined))
+    }
+  }
 }
 
 const getRedisHealthStatus = async () => {
@@ -336,8 +343,8 @@ const getKafkaHealthStatus = async () => {
 export const getFlinkHealthStatus = async () => {
   try {
     const responses = await Promise.all(
-      [axios.get(config?.flink_job_configs?.masterdata_processor_job_manager_url as string + "/jobs"),
-      axios.get(config?.flink_job_configs?.pipeline_merged_job_manager_url as string + "/jobs")]
+      [axios.get(config?.flink_job_configs?.masterdata_processor_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout() }),
+      axios.get(config?.flink_job_configs?.pipeline_merged_job_manager_url as string + "/jobs", { timeout: healthCheckTimeout() })]
     )
     const isHealthy = _.every(responses, (response: any) => {
       const { data = {} } = response;
@@ -352,7 +359,7 @@ export const getFlinkHealthStatus = async () => {
 
 const getDruidHealthStatus = async () => {
   try {
-    const { data = false } = await druidHttpService.get("/status/health")
+    const { data = false } = await druidHttpService.get("/status/health", { timeout: healthCheckTimeout() })
     return data ? HealthStatus.Healthy : HealthStatus.UnHealthy
   } catch (error) {
     logger.error(error)
@@ -510,4 +517,82 @@ return data;
 
 export const restartDruidIndexers = async (datasources: any) => {
   await Promise.all(_.map(datasources, (datasource) => restartDruidSupervisors(datasource["datasource"])))
+}
+
+export const mapWithConcurrency = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>, shouldStop: () => boolean = () => false): Promise<(R | undefined)[]> => {
+  const results: (R | undefined)[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length && !shouldStop()) {
+      const index = next++
+      results[index] = await fn(items[index])
+    }
+  }
+  await Promise.all(_.times(Math.max(1, Math.min(limit, items.length)), worker))
+  return results
+}
+
+const getProcessingStatsToday = async (datasetIds: string[], timeout?: number, signal?: AbortSignal): Promise<Record<string, { count: number, processing_time: number }>> => {
+  const startDate = moment().format(dateFormat);
+  const endDate = moment().add(1, "d").format(dateFormat);
+  const { data } = await executeNativeQuery({
+    "queryType": "groupBy",
+    "dataSource": "system-events",
+    "intervals": `${startDate}/${endDate}`,
+    "granularity": { "type": "all", "timeZone": "Asia/Kolkata" },
+    "filter": {
+      "type": "and",
+      "fields": [
+        { "type": "selector", "dimension": "ctx_module", "value": "processing" },
+        { "type": "in", "dimension": "ctx_dataset", "values": datasetIds },
+        { "type": "in", "dimension": "ctx_pdata_id", "values": ["MasterDataProcessorJob", "DruidRouterJob"] },
+        { "type": "selector", "dimension": "error_code", "value": null }
+      ]
+    },
+    "dimensions": ["ctx_dataset", "ctx_pdata_id"],
+    "aggregations": [
+      { "type": "longSum", "name": "count", "fieldName": "count" },
+      { "type": "longSum", "name": "processing_time", "fieldName": "total_processing_time" }
+    ]
+  }, timeout, signal)
+  return _.reduce(data, (acc: Record<string, { count: number, processing_time: number }>, row: any) => {
+    const event = _.get(row, "event", {})
+    acc[`${event.ctx_dataset}|${event.ctx_pdata_id}`] = { count: event.count || 0, processing_time: event.processing_time || 0 }
+    return acc
+  }, {})
+}
+
+export type DatasetProcessingHealth = { components: ProcessingComponent[], status: string }
+
+export const getProcessingHealthForDatasets = async (
+  datasets: Record<string, any>[],
+  options: { concurrency: number, statsTimeout?: number, signal?: AbortSignal }
+): Promise<{ results: Record<string, DatasetProcessingHealth>, complete: boolean }> => {
+  const { concurrency, statsTimeout, signal } = options
+  const threshold = await SystemConfig.getThresholds("processing")
+  let stats: Record<string, { count: number, processing_time: number }>
+  try {
+    stats = await getProcessingStatsToday(_.uniq(_.map(datasets, "dataset_id")), statsTimeout, signal)
+  } catch (error) {
+    // Without today's stats no dataset's processing health is known; report none rather than all UnHealthy.
+    logger.warn({ message: "Processing stats query failed, processing health unavailable", aborted: !!signal?.aborted, error })
+    return { results: {}, complete: false }
+  }
+  const results: Record<string, DatasetProcessingHealth> = {}
+  await mapWithConcurrency(datasets, concurrency, async (dataset) => {
+    const datasetId = _.get(dataset, "dataset_id")
+    const isMasterDataset = _.get(dataset, "type") == DatasetType.master
+    const row = _.get(stats, `${datasetId}|${isMasterDataset ? "MasterDataProcessorJob" : "DruidRouterJob"}`)
+    const count = row ? row.count : 0
+    const avgCount = row && row.count > 0 ? row.processing_time / row.count / 1000 : 0
+    const components = await getProcessingComponents(datasetId, count, HealthStatus.Healthy, avgCount, HealthStatus.Healthy, threshold, signal)
+    // Calls cut off by the abort report UnHealthy, so a dataset that was interrupted is left out.
+    if (signal?.aborted) return
+    results[datasetId] = { components, status: overallStatus(components) }
+  }, () => !!signal?.aborted)
+  const complete = _.size(results) === _.size(_.uniqBy(datasets, "dataset_id"))
+  if (!complete) {
+    logger.warn({ message: "Processing health deadline reached, skipped remaining datasets", checked: _.size(results), skipped: datasets.length - _.size(results) })
+  }
+  return { results, complete }
 }
