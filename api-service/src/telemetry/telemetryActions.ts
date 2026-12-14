@@ -4,6 +4,7 @@ export default {
     "readDataset": "dataset:read",
     "denormPreviewDataset": "dataset:denorm-preview",
     "listDatasets": "dataset:list",
+    "listDatasetMetrics": "dataset:list:metrics",
     "createDatasource": "datasource:create",
     "updateDatasource": "datasource:update",
     "getDatasource": "datasource:get",
