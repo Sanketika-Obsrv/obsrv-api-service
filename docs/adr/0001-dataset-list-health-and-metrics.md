@@ -29,7 +29,7 @@ Limits of the value:
 ### Day counts and failures
 Defined as the consoles' per-card queries did, so the numbers do not change when the consoles read them from this API:
 - `events_today` / `events_yesterday`: events the router delivered successfully (`system-events` with `ctx_module=processing`, `ctx_pdata_pid=router`, no `error_code`), over Asia/Kolkata days, in one Druid query for all datasets.
-- `failed_today` (Live datasets only): the sum over the day of every pipeline stage's failure counters in Prometheus (dedup, validator, extractor failed and duplicate, transform, and router except for master datasets), one query per dataset at `dataset_list_prometheus_concurrency`. The counters are read with one name selector, so a counter with no series adds nothing; if Prometheus has no series at all for the dataset, the value is `null`.
+- `failed_today` (Live datasets only): the sum over the day of every pipeline stage's failure counters in Prometheus (dedup, validator, extractor failed and duplicate, transform, and router except for master datasets), one query per dataset at `dataset_list_prometheus_concurrency`. Each counter is summed separately, tagged with its own label and joined with `or`, so a counter with no series adds nothing and counters with the same labels don't collide (a single `{__name__=~"..."}` selector fails with "vector cannot contain metrics with the same labelset" once `sum_over_time` drops the names). If Prometheus has no series at all for the dataset, the value is `null`.
 
 ### Unknown values are null
 A metric that could not be fetched (no datasource, query failed, deadline reached) is returned as `null`, not 0. The consoles show `—`.

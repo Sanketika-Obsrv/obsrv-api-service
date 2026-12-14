@@ -524,19 +524,22 @@ describe("FAILED EVENTS COUNT", () => {
         nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query((query: any) => {
             queries.push(query.query);
             return query.time === "1765045799";
-        }).reply(200, { data: { result: [{ value: [1765045799, "12"] }] } });
+        }).reply(200, { data: { result: [{ metric: {}, value: [1765045799, "12"] }] } });
 
         const eventCount = await healthService.getFailedEventsCount("my-data.set", false, 1765045799);
         const masterCount = await healthService.getFailedEventsCount("my-master", true, 1765045799);
 
         expect(eventCount).to.equal(12);
         expect(masterCount).to.equal(12);
-        const counterNames = (query: string) => query.match(/__name__=~"([^"]+)"/)?.[1].split("|") || [];
-        expect(queries[0]).to.match(/^sum\(sum_over_time\(\{__name__=~"[^"]+"\}\[1d\]\)\)$/);
-        expect(counterNames(queries[0])).to.have.length(6);
-        expect(counterNames(queries[0])).to.include("flink_taskmanager_job_task_operator_PipelinePreprocessorJob_my_data_set_validator_failed_count");
-        expect(counterNames(queries[0])).to.include("flink_taskmanager_job_task_operator_DruidRouterJob_my_data_set_failed_event_count");
-        expect(counterNames(queries[1])).to.have.length(5);
+        // nock can't evaluate PromQL, so pin the shape that avoids Prometheus' duplicate-labelset error.
+        const terms = (query: string) => query.slice("sum(".length, -1).split(" or ");
+        expect(queries[0].startsWith("sum(label_replace(sum(sum_over_time(")).to.be.true;
+        expect(queries[0]).to.not.contain("__name__");
+        expect(terms(queries[0])).to.have.length(6);
+        expect(terms(queries[0])).to.include('label_replace(sum(sum_over_time(flink_taskmanager_job_task_operator_PipelinePreprocessorJob_my_data_set_validator_failed_count[1d])), "counter", "PipelinePreprocessorJob_validator_failed_count", "", "")');
+        expect(queries[0]).to.contain("DruidRouterJob_my_data_set_failed_event_count[1d]");
+        expect(_.uniq(_.map(terms(queries[0]), (term) => term.match(/"counter", "([^"]+)"/)?.[1]))).to.have.length(6);
+        expect(terms(queries[1])).to.have.length(5);
         expect(queries[1]).to.not.contain("DruidRouterJob");
     });
 
@@ -641,8 +644,20 @@ describe("INT FROM ENV", () => {
     });
 
     it("keeps dataset_list_max_metrics_ids at 20 or more, so the consoles' 20-id requests always fit", () => {
-        expect(intFromEnv("10", 50, 20)).to.equal(50);
-        expect(intFromEnv("20", 50, 20)).to.equal(20);
+        const configPath = require.resolve("../../../configs/Config");
+        const original = process.env.dataset_list_max_metrics_ids;
+        const loadConfig = (value: string) => {
+            process.env.dataset_list_max_metrics_ids = value;
+            delete require.cache[configPath];
+            return require(configPath).config.dataset_list_config.max_metrics_ids;
+        };
+        try {
+            expect(loadConfig("10")).to.equal(50);
+            expect(loadConfig("20")).to.equal(20);
+        } finally {
+            if (original === undefined) delete process.env.dataset_list_max_metrics_ids; else process.env.dataset_list_max_metrics_ids = original;
+            delete require.cache[configPath];
+        }
     });
 
     it("falls back to the default for values below the minimum", () => {
