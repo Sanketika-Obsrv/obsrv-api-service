@@ -40,7 +40,8 @@ const send = async (payload: Record<string, any>, topic: string) => {
 }
 
 const isHealthy = async () => {
-  const admin = kafka.admin();
+  // No retries: a health check that keeps reconnecting in the background outlives its timeout during an outage.
+  const admin = kafka.admin({ retry: { retries: 0 } });
   try {
     await admin.connect();
     return true

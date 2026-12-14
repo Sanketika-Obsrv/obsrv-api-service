@@ -8,26 +8,29 @@ const druidPassword = _.get(config, "query_api.druid.password");
 const nativeQueryEndpoint = `${druidHost}:${druidPort}${config.query_api.druid.native_query_path}`;
 const sqlQueryEndpoint = `${druidHost}:${druidPort}${config.query_api.druid.sql_query_path}`;
 
-export const executeNativeQuery = async (payload: any, timeout?: number) => {
+export const executeNativeQuery = async (payload: any, timeout?: number, signal?: AbortSignal) => {
     const queryResult = await axios.post(nativeQueryEndpoint, payload,
         {
             auth: {
                 username: druidUsername,
                 password: druidPassword,
             },
-            timeout
+            timeout,
+            signal
         }
     )
     return queryResult;
 }
 
-export const executeSqlQuery = async (payload: any) => {
+export const executeSqlQuery = async (payload: any, timeout?: number, signal?: AbortSignal) => {
     const queryResult = await axios.post(sqlQueryEndpoint, payload,
         {
             auth: {
                 username: druidUsername,
                 password: druidPassword,
             },
+            timeout,
+            signal
         }
     )
     return queryResult;

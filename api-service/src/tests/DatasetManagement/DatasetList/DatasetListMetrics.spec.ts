@@ -3,8 +3,6 @@ import spies from "chai-spies";
 import nock from "nock";
 import { describe, it } from "mocha";
 import _ from "lodash";
-import dayjs from "dayjs";
-import utc from "dayjs/plugin/utc";
 import * as druidConnection from "../../../connections/druidConnection";
 import * as healthService from "../../../services/DatasetHealthService";
 import * as databaseConnection from "../../../connections/databaseConnection";
@@ -16,7 +14,6 @@ import { intFromEnv } from "../../../configs/intFromEnv";
 import { TestInputsForDatasetList } from "./Fixtures";
 
 chai.use(spies);
-dayjs.extend(utc);
 
 const liveEvent = { dataset_id: "orders", type: "event", status: "Live", datasource_ref: "orders.1_day" };
 const liveEventSecondPrimary = { dataset_id: "orders", type: "event", status: "Live", datasource_ref: "orders_druid" };
@@ -25,21 +22,34 @@ const retired = { dataset_id: "old-orders", type: "event", status: "Retired", da
 const purged = { dataset_id: "older-orders", type: "event", status: "Purged", datasource_ref: "older_orders" };
 
 const healthyProcessing = (datasets: any[]) =>
-    Promise.resolve(_.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [{ type: "eventsProcessedCount", status: "Healthy" }] }])));
+    Promise.resolve({ results: _.fromPairs(_.map(datasets, (dataset) => [dataset.dataset_id, { status: "Healthy", components: [{ type: "eventsProcessedCount", status: "Healthy" }] }])), complete: true });
+
 
 describe("DATASET LIST METRICS", () => {
     const originalConfig = { ...config.dataset_list_config };
     let druidPayloads: any[];
+    let sqlPayloads: any[];
+    let failedCountCalls: any[][];
 
     beforeEach(() => {
         resetDatasetListMetricsCache();
         druidPayloads = [];
+        sqlPayloads = [];
         chai.spy.on(druidConnection, "executeNativeQuery", (payload: any) => {
             druidPayloads.push(payload);
             return Promise.resolve({ data: [] });
         });
+        chai.spy.on(druidConnection, "executeSqlQuery", (payload: any) => {
+            sqlPayloads.push(payload);
+            return Promise.resolve({ data: [{ datasource: "orders.1_day", event_count: 1234 }] });
+        });
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
             Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }, { name: "orders_druid", properties: { segments: { replicatedSize: 7 } } }] }));
+        failedCountCalls = [];
+        chai.spy.on(healthService, "getFailedEventsCount", (...args: any[]) => {
+            failedCountCalls.push(args);
+            return Promise.resolve(2);
+        });
     });
 
     afterEach(() => {
@@ -71,9 +81,10 @@ describe("DATASET LIST METRICS", () => {
         expect(checkedIds).to.deep.equal(["orders"]);
         const retiredRow = _.find(result, { dataset_id: "old-orders" });
         expect(retiredRow).to.deep.include({ health: null, unhealthy_components: [] });
-        expect(retiredRow?.metrics).to.include({ storage_size_bytes: 100, total_events: 0 });
+        expect(retiredRow?.metrics).to.include({ storage_size_bytes: 100, total_events: 1234 });
         expect(_.find(result, { dataset_id: "older-orders" })?.metrics).to.be.an("object");
-        expect(_.every(druidPayloads, (payload) => _.includes(payload.filter.values || payload.filter.fields[0].values, "old-orders"))).to.be.true;
+        const systemEventQueries = _.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events");
+        expect(_.every(systemEventQueries, (payload) => _.includes(payload.filter.values || payload.filter.fields[0].values, "old-orders"))).to.be.true;
     });
 
     it("skips health checks but returns metrics when there are no Live datasets", async () => {
@@ -84,20 +95,151 @@ describe("DATASET LIST METRICS", () => {
 
         expect(infra).to.not.have.been.called();
         expect(processing).to.not.have.been.called();
-        expect(druidPayloads).to.have.length(4);
+        expect(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events")).to.have.length(2);
+        expect(failedCountCalls).to.have.length(0);
+        expect(sqlPayloads).to.have.length(1);
         expect(_.every(result, (row) => row.health === null && _.isObject(row.metrics))).to.be.true;
     });
 
-    it("bounds the total events query to the configured look-back instead of all time", async () => {
+    it("counts every dataset's all-time volume from segment metadata in one query, not from system-events", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveMaster, retired]);
+
+        expect(_.find(result, { dataset_id: "orders" })?.metrics).to.include({ total_events: 1234 });
+        expect(_.find(result, { dataset_id: "users" })?.metrics).to.include({ total_events: 0 });
+        expect(sqlPayloads).to.have.length(1);
+        expect(sqlPayloads[0].query).to.match(/FROM sys\.segments/);
+        expect(sqlPayloads[0].query).to.match(/"is_overshadowed" = 0/);
+        expect(sqlPayloads[0].query).to.match(/GROUP BY "datasource"/);
+        expect(_.filter(druidPayloads, (payload) => _.isString(payload.dataSource))).to.have.length(0);
+        const systemEventIntervals = _.map(_.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events"), (payload) => payload.intervals.intervals[0]);
+        expect(_.some(systemEventIntervals, (interval) => interval.startsWith("2000-01-01"))).to.be.false;
+    });
+
+    it("gives each row of a dataset listed twice the volume of its own datasource", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveEventSecondPrimary]);
+
+        expect(_.map(result, "metrics.total_events")).to.deep.equal([1234, 0]);
+    });
+
+    it("returns null volume and size for a dataset without a Druid datasource", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const lakehouseOnly = { dataset_id: "lake", type: "event", status: "Live" };
+
+        const result = await enrichDatasetsWithMetrics([lakehouseOnly]);
+
+        expect(result[0].metrics).to.include({ total_events: null, storage_size_bytes: null });
+    });
+
+    it("returns null volume when the row count query fails, without failing the other metrics", async () => {
+        chai.spy.restore(druidConnection, "executeNativeQuery");
+        chai.spy.restore(druidConnection, "executeSqlQuery");
+        chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [{ event: { ctx_dataset: "orders", total_events_count: 9 } }] }));
+        chai.spy.on(druidConnection, "executeSqlQuery", () => Promise.reject(new Error("Unauthorized")));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect(result[0].metrics).to.include({ total_events: null, events_today: 9, storage_size_bytes: 100 });
+    });
+
+    it("returns null volume when the row count query hangs past the deadline", async () => {
+        config.dataset_list_config.deadline_ms = 50;
+        chai.spy.restore(druidConnection, "executeSqlQuery");
+        chai.spy.on(druidConnection, "executeSqlQuery", () => new Promise(() => undefined));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const startedAt = Date.now();
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect(Date.now() - startedAt).to.be.lessThan(1000);
+        expect(result[0].metrics).to.include({ total_events: null, storage_size_bytes: 100 });
+    });
+
+    it("shares one row count query across pages, but retries it after a failure", async () => {
+        chai.spy.restore(druidConnection, "executeSqlQuery");
+        let fail = true;
+        const rowCounts = chai.spy.on(druidConnection, "executeSqlQuery", () =>
+            fail ? Promise.reject(new Error("broker down")) : Promise.resolve({ data: [{ datasource: "orders.1_day", event_count: 1234 }] }));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const page = (index: number) => [{ dataset_id: `ds-${index}`, type: "event", status: "Live", datasource_ref: "orders.1_day" }];
+
+        const failed = await enrichDatasetsWithMetrics(page(1));
+        fail = false;
+        const second = await enrichDatasetsWithMetrics(page(2));
+        const third = await enrichDatasetsWithMetrics(page(3));
+
+        expect(failed[0].metrics).to.include({ total_events: null });
+        expect(second[0].metrics).to.include({ total_events: 1234 });
+        expect(third[0].metrics).to.include({ total_events: 1234 });
+        expect(rowCounts).to.have.been.called.twice;
+    });
+
+    it("does not change a cached result when the volume query resolves after the deadline", async () => {
+        config.dataset_list_config.deadline_ms = 30;
+        let resolveLate: (value: unknown) => void = () => undefined;
+        chai.spy.restore(druidConnection, "executeSqlQuery");
+        chai.spy.on(druidConnection, "executeSqlQuery", () => new Promise((resolve) => { resolveLate = resolve; }));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
+        expect(result[0].metrics).to.include({ total_events: null });
+        resolveLate({ data: [{ datasource: "orders.1_day", event_count: 99 }] });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const cached = await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect(cached[0].metrics).to.include({ total_events: null });
+    });
+
+    it("counts today's and yesterday's events as router-delivered events over Asia/Kolkata days, like the consoles", async () => {
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
 
         await enrichDatasetsWithMetrics([liveEvent]);
 
-        const intervals = _.map(druidPayloads, (payload) => payload.intervals.intervals[0]);
-        const expectedStart = dayjs.utc().startOf("day").subtract(config.dataset_list_config.total_events_lookback_days, "day").toISOString();
-        expect(_.some(intervals, (interval) => interval.startsWith("2000-01-01"))).to.be.false;
-        expect(_.some(intervals, (interval) => interval.startsWith(expectedStart))).to.be.true;
+        const dayQueries = _.filter(druidPayloads, (payload) => _.get(payload, "dataSource.name") === "system-events");
+        expect(dayQueries).to.have.length(2);
+        _.forEach(dayQueries, (query) => {
+            expect(query.granularity).to.deep.equal({ type: "all", timeZone: "Asia/Kolkata" });
+            expect(query.filter.fields).to.deep.include.members([
+                { type: "selector", dimension: "ctx_module", value: "processing" },
+                { type: "selector", dimension: "ctx_pdata_pid", value: "router" },
+                { type: "selector", dimension: "error_code", value: null }
+            ]);
+            const [start, end] = query.intervals.intervals[0].split("/");
+            expect(start).to.match(/T00:00:00\+05:30$/);
+            expect(end).to.match(/T00:00:00\+05:30$/);
+        });
+    });
+
+    it("reads failed events today from Prometheus for Live datasets only, and returns null when that fails", async () => {
+        chai.spy.restore(healthService, "getFailedEventsCount");
+        const calls: any[][] = [];
+        chai.spy.on(healthService, "getFailedEventsCount", (...args: any[]) => {
+            calls.push(args);
+            return Promise.resolve(args[0] === "users" ? null : 7);
+        });
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveMaster, retired]);
+
+        expect(_.map(calls, (call) => [call[0], call[1]]).sort()).to.deep.equal([["orders", false], ["users", true]]);
+        expect(_.find(result, { dataset_id: "orders" })?.metrics).to.include({ failed_today: 7 });
+        expect(_.find(result, { dataset_id: "users" })?.metrics).to.include({ failed_today: null });
+        expect(_.find(result, { dataset_id: "old-orders" })?.metrics).to.include({ failed_today: null });
+        const endOfDay = calls[0][2];
+        expect(new Date(endOfDay * 1000).toISOString()).to.match(/T18:29:59\.000Z$/);
     });
 
     it("shows redis health only for master datasets", async () => {
@@ -137,7 +279,7 @@ describe("DATASET LIST METRICS", () => {
         expect(result[0].metrics).to.include({ storage_size_bytes: 100 });
     });
 
-    it("returns zero metrics when Druid queries fail", async () => {
+    it("returns null, not 0, for metrics whose Druid queries fail", async () => {
         chai.spy.restore(druidConnection, "executeNativeQuery");
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.reject(new Error("Request failed with status code 500")));
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
@@ -145,7 +287,7 @@ describe("DATASET LIST METRICS", () => {
 
         const result = await enrichDatasetsWithMetrics([liveEvent]);
 
-        expect(result[0].metrics).to.include({ total_events: 0, events_today: 0, failed_today: 0 });
+        expect(result[0].metrics).to.include({ events_today: null, events_yesterday: null, failed_today: 2, storage_size_bytes: 100 });
     });
 
     it("shares one computation between concurrent calls and caches it for repeat calls", async () => {
@@ -177,6 +319,102 @@ describe("DATASET LIST METRICS", () => {
         expect(infra).to.have.been.called.twice;
     });
 
+    it("shares one infra health check across different dataset sets (pages)", async () => {
+        const infra = chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        const processing = chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const page1 = [liveEvent];
+        const page2 = [{ dataset_id: "payments", type: "event", status: "Live", datasource_ref: "payments.1_day" }];
+
+        await enrichDatasetsWithMetrics(page1);
+        await enrichDatasetsWithMetrics(page2);
+
+        expect(infra).to.have.been.called.once;
+        expect(processing).to.have.been.called.twice;
+    });
+
+    it("shares one Druid datasource size lookup across pages, but retries it after a failure", async () => {
+        chai.spy.restore(druidConnection, "getDatasourceListWithSizeFromDruid");
+        let fail = true;
+        const sizes = chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () =>
+            fail ? Promise.reject(new Error("coordinator down")) : Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }] }));
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const page = (index: number) => [{ dataset_id: `ds-${index}`, type: "event", status: "Live", datasource_ref: "orders.1_day" }];
+
+        const failed = await enrichDatasetsWithMetrics(page(1));
+        fail = false;
+        const second = await enrichDatasetsWithMetrics(page(2));
+        const third = await enrichDatasetsWithMetrics(page(3));
+
+        expect(failed[0].metrics).to.include({ storage_size_bytes: null });
+        expect(second[0].metrics).to.include({ storage_size_bytes: 100 });
+        expect(third[0].metrics).to.include({ storage_size_bytes: 100 });
+        expect(sizes).to.have.been.called.twice;
+    });
+
+    it("leaves health unknown when processing health is unavailable and infra is healthy", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", () => Promise.resolve({ results: {}, complete: false }));
+
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect(result[0]).to.deep.include({ health: null, unhealthy_components: [] });
+    });
+
+    it("still reports an infra outage when processing health is unavailable", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve({ status: "UnHealthy", components: [{ type: "druid", status: "UnHealthy" }, { type: "flink", status: "Healthy" }, { type: "redis", status: "UnHealthy" }] }));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", () => Promise.resolve({ results: {}, complete: false }));
+
+        const result = await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect(result[0]).to.deep.include({ health: "UnHealthy", unhealthy_components: ["druid"] });
+    });
+
+    it("does not let a slow failed size lookup evict a newer cached one", async () => {
+        config.dataset_list_config.cache_ttl_ms = 40;
+        chai.spy.restore(druidConnection, "getDatasourceListWithSizeFromDruid");
+        let call = 0;
+        const sizes = chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => {
+            call++;
+            if (call === 1) return new Promise((_resolve, reject) => setTimeout(() => reject(new Error("slow failure")), 80));
+            return Promise.resolve({ data: [{ name: "orders.1_day", properties: { segments: { replicatedSize: 100 } } }] });
+        });
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+        const page = (index: number) => [{ dataset_id: `ds-${index}`, type: "event", status: "Live", datasource_ref: "orders.1_day" }];
+
+        const first = enrichDatasetsWithMetrics(page(1));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await enrichDatasetsWithMetrics(page(2));
+        await first;
+        const third = await enrichDatasetsWithMetrics(page(3));
+
+        expect(third[0].metrics).to.include({ storage_size_bytes: 100 });
+        expect(sizes).to.have.been.called.twice;
+    });
+
+    it("keeps health for datasets that finished when the deadline is hit", async () => {
+        config.dataset_list_config.deadline_ms = 50;
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        chai.spy.on(healthService, "getProcessingHealthForDatasets", (_datasets: any[], options: any) => new Promise((resolve) => {
+            options.signal.addEventListener("abort", () => resolve({ results: { orders: { status: "Healthy", components: [] } }, complete: false }));
+        }));
+
+        const result = await enrichDatasetsWithMetrics([liveEvent, liveMaster]);
+
+        expect(_.find(result, { dataset_id: "orders" })).to.include({ health: "Healthy" });
+        expect(_.find(result, { dataset_id: "users" })).to.include({ health: null });
+    });
+
+    it("gives the Druid processing stats query half of the deadline", async () => {
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
+        const processing = chai.spy.on(healthService, "getProcessingHealthForDatasets", healthyProcessing);
+
+        await enrichDatasetsWithMetrics([liveEvent]);
+
+        expect((processing as any).__spy.calls[0][1].statsTimeout).to.equal(Math.floor(config.dataset_list_config.deadline_ms / 2));
+    });
+
     it("recomputes once the cache expires", async () => {
         config.dataset_list_config.cache_ttl_ms = 0;
         const infra = chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
@@ -205,13 +443,15 @@ describe("PROCESSING HEALTH FOR DATASETS", () => {
         }));
         nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
 
-        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "master" }], 2);
+        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "master" }], { concurrency: 2 });
 
         expect(druid).to.have.been.called.once;
-        expect(_.find(result.orders.components, { type: "eventsProcessedCount" })).to.include({ count: 200, status: "Healthy" });
-        expect(_.find(result.orders.components, { type: "avgProcessingSpeedInSec" })).to.include({ count: 2 });
-        expect(_.find(result.users.components, { type: "eventsProcessedCount" })).to.include({ count: 10 });
-        expect(result.orders.status).to.equal("Healthy");
+        expect(result.complete).to.be.true;
+        const results = result.results;
+        expect(_.find(results.orders.components, { type: "eventsProcessedCount" })).to.include({ count: 200, status: "Healthy" });
+        expect(_.find(results.orders.components, { type: "avgProcessingSpeedInSec" })).to.include({ count: 2 });
+        expect(_.find(results.users.components, { type: "eventsProcessedCount" })).to.include({ count: 10 });
+        expect(results.orders.status).to.equal("Healthy");
     });
 
     it("marks transform failures on the transform component, not the denorm one", async () => {
@@ -221,30 +461,100 @@ describe("PROCESSING HEALTH FOR DATASETS", () => {
         nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query((query: any) => /TransformerJob/.test(query.query)).reply(200, { data: { result: [{ value: [0, "50"] }] } });
         nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
 
-        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }], 1);
+        const { results } = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }], { concurrency: 1 });
 
-        expect(_.find(result.orders.components, { type: "transformFailureCount" })).to.include({ status: "UnHealthy" });
-        expect(_.find(result.orders.components, { type: "denormFailureCount" })).to.include({ status: "Healthy" });
+        expect(_.find(results.orders.components, { type: "transformFailureCount" })).to.include({ status: "UnHealthy" });
+        expect(_.find(results.orders.components, { type: "denormFailureCount" })).to.include({ status: "Healthy" });
     });
 
-    it("stops starting new datasets once the deadline has passed", async () => {
+    it("starts no datasets once the signal is aborted", async () => {
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
         const prometheus = nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
+        const controller = new AbortController();
+        controller.abort();
 
-        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "master" }], 1, undefined, Date.now() - 1);
+        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "master" }], { concurrency: 1, signal: controller.signal });
 
-        expect(result).to.deep.equal({});
+        expect(result).to.deep.equal({ results: {}, complete: false });
         expect(prometheus.isDone()).to.be.false;
     });
 
-    it("marks processing unhealthy when the Druid stats query fails", async () => {
+    it("cancels a dataset's Prometheus calls on abort and leaves that dataset out instead of reporting it UnHealthy", async () => {
+        chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
+        nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query((query: any) => !/users/.test(query.query)).reply(200, { data: { result: [] } });
+        nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query((query: any) => /users/.test(query.query)).delay(5000).reply(200, { data: { result: [] } });
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), 100);
+
+        const startedAt = Date.now();
+        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "event" }], { concurrency: 1, signal: controller.signal });
+
+        expect(Date.now() - startedAt).to.be.lessThan(1000);
+        expect(_.keys(result.results)).to.deep.equal(["orders"]);
+        expect(result.complete).to.be.false;
+    });
+
+    it("reports no processing health, rather than UnHealthy for every dataset, when the Druid stats query fails", async () => {
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.reject(new Error("timeout of 10000ms exceeded")));
-        nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
+        const prometheus = nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
 
-        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }], 1);
+        const result = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }, { dataset_id: "users", type: "master" }], { concurrency: 1 });
 
-        expect(result.orders.status).to.equal("UnHealthy");
-        expect(_.find(result.orders.components, { type: "eventsProcessedCount" })).to.include({ status: "UnHealthy" });
+        expect(result).to.deep.equal({ results: {}, complete: false });
+        expect(prometheus.isDone()).to.be.false;
+    });
+
+    it("runs a dataset's four Prometheus queries in parallel", async () => {
+        chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
+        nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query(true).delay(150).reply(200, { data: { result: [] } });
+
+        const startedAt = Date.now();
+        const { results } = await healthService.getProcessingHealthForDatasets([{ dataset_id: "orders", type: "event" }], { concurrency: 1 });
+
+        expect(Date.now() - startedAt).to.be.lessThan(450);
+        expect(results.orders.components).to.have.length(6);
+    });
+});
+
+describe("FAILED EVENTS COUNT", () => {
+    afterEach(() => nock.cleanAll());
+
+    it("sums every stage's failure counters over the day, without the router counter for master datasets", async () => {
+        const queries: string[] = [];
+        nock(config.query_api.prometheus.url).persist().get("/api/v1/query").query((query: any) => {
+            queries.push(query.query);
+            return query.time === "1765045799";
+        }).reply(200, { data: { result: [{ metric: {}, value: [1765045799, "12"] }] } });
+
+        const eventCount = await healthService.getFailedEventsCount("my-data.set", false, 1765045799);
+        const masterCount = await healthService.getFailedEventsCount("my-master", true, 1765045799);
+
+        expect(eventCount).to.equal(12);
+        expect(masterCount).to.equal(12);
+        // nock can't evaluate PromQL, so pin the shape that avoids Prometheus' duplicate-labelset error.
+        const terms = (query: string) => query.slice("sum(".length, -1).split(" or ");
+        expect(queries[0].startsWith("sum(label_replace(sum(sum_over_time(")).to.be.true;
+        expect(queries[0]).to.not.contain("__name__");
+        expect(terms(queries[0])).to.have.length(6);
+        expect(terms(queries[0])).to.include('label_replace(sum(sum_over_time(flink_taskmanager_job_task_operator_PipelinePreprocessorJob_my_data_set_validator_failed_count[1d])), "counter", "PipelinePreprocessorJob_validator_failed_count", "", "")');
+        expect(queries[0]).to.contain("DruidRouterJob_my_data_set_failed_event_count[1d]");
+        expect(_.uniq(_.map(terms(queries[0]), (term) => term.match(/"counter", "([^"]+)"/)?.[1]))).to.have.length(6);
+        expect(terms(queries[1])).to.have.length(5);
+        expect(queries[1]).to.not.contain("DruidRouterJob");
+    });
+
+    it("returns null, not 0, when Prometheus has no series for the dataset or the query fails", async () => {
+        nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
+        nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(500, {});
+
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(null);
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(null);
+    });
+
+    it("returns 0 when the counters exist and sum to zero", async () => {
+        nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [{ value: [1, "0"] }] } });
+
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(0);
     });
 });
 
@@ -326,6 +636,28 @@ describe("INT FROM ENV", () => {
         expect(intFromEnv(undefined, 20000)).to.equal(20000);
         expect(intFromEnv("", 20000)).to.equal(20000);
         expect(intFromEnv("abc", 20000)).to.equal(20000);
+    });
+
+    it("accepts 0 when the minimum is 0, so the cache TTL can be turned off", () => {
+        expect(intFromEnv("0", 30000, 0)).to.equal(0);
+        expect(intFromEnv("-1", 30000, 0)).to.equal(30000);
+    });
+
+    it("keeps dataset_list_max_metrics_ids at 20 or more, so the consoles' 20-id requests always fit", () => {
+        const configPath = require.resolve("../../../configs/Config");
+        const original = process.env.dataset_list_max_metrics_ids;
+        const loadConfig = (value: string) => {
+            process.env.dataset_list_max_metrics_ids = value;
+            delete require.cache[configPath];
+            return require(configPath).config.dataset_list_config.max_metrics_ids;
+        };
+        try {
+            expect(loadConfig("10")).to.equal(50);
+            expect(loadConfig("20")).to.equal(20);
+        } finally {
+            if (original === undefined) delete process.env.dataset_list_max_metrics_ids; else process.env.dataset_list_max_metrics_ids = original;
+            delete require.cache[configPath];
+        }
     });
 
     it("falls back to the default for values below the minimum", () => {
