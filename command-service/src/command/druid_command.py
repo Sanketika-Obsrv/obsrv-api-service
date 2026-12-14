@@ -38,7 +38,7 @@ class DruidCommand(ICommand):
 
     def _submit_ingestion_task(self, dataset_id):
         datasources_records = self.db_service.execute_select_all(
-            sql=f"SELECT dso.*, dt.type as dataset_type FROM datasources dso, datasets dt WHERE dso.dataset_id = %s AND dso.dataset_id = dt.id",
+            sql=f"SELECT dso.*, dt.type as dataset_type, dt.dataset_config as dataset_config FROM datasources dso, datasets dt WHERE dso.dataset_id = %s AND dso.dataset_id = dt.id",
             params=(dataset_id,)
         )
         if datasources_records is not None:
@@ -48,6 +48,10 @@ class DruidCommand(ICommand):
             task_submitted = 1
             for record in datasources_records:
                 if record["dataset_type"] == "event" and record["type"] == "druid":
+                    if not self._druid_enabled(record):
+                        # Druid is switched off for this dataset: stop its ingestion instead of submitting it again.
+                        self._terminate_supervisor(record["datasource_ref"])
+                        continue
                     print(f"Submitting ingestion task for datasource  ...")
                     ingestion_spec = json.dumps(record["ingestion_spec"])
                     response = self.http_service.post(
@@ -73,6 +77,21 @@ class DruidCommand(ICommand):
             return ActionResponse(
                 status="ERROR", status_code=404, error_message="DATASET_ID_NOT_FOUND"
             )
+
+    @staticmethod
+    def _druid_enabled(record):
+        config = record.get("dataset_config") or {}
+        if isinstance(config, str):
+            config = json.loads(config)
+        return (config.get("indexing_config") or {}).get("olap_store_enabled") is not False
+
+    def _terminate_supervisor(self, datasource_ref):
+        # 404 just means there is no running supervisor; that is fine.
+        response = self.http_service.post(
+            url=f"{self.router_url}/{self.supervisor_endpoint}/{datasource_ref}/terminate",
+            headers={"Authorization": f"Basic {self.auth}"}
+        )
+        print(f"Druid is off; terminate supervisor {datasource_ref}: HTTP {response.status}")
 
     def _delete_draft_dataset(self, dataset_id, draft_dataset_id):
 
