@@ -50,7 +50,9 @@ class DruidCommand(ICommand):
                 if record["dataset_type"] == "event" and record["type"] == "druid":
                     if not self._druid_enabled(record):
                         # Druid is switched off for this dataset: stop its ingestion instead of submitting it again.
-                        self._terminate_supervisor(record["datasource_ref"])
+                        if not self._terminate_supervisor(record["datasource_ref"]):
+                            task_submitted = 0
+                            break
                         continue
                     print(f"Submitting ingestion task for datasource  ...")
                     ingestion_spec = json.dumps(record["ingestion_spec"])
@@ -86,12 +88,13 @@ class DruidCommand(ICommand):
         return (config.get("indexing_config") or {}).get("olap_store_enabled") is not False
 
     def _terminate_supervisor(self, datasource_ref):
-        # 404 just means there is no running supervisor; that is fine.
+        # 404 means there is no running supervisor, so there is nothing to stop.
         response = self.http_service.post(
             url=f"{self.router_url}/{self.supervisor_endpoint}/{datasource_ref}/terminate",
             headers={"Authorization": f"Basic {self.auth}"}
         )
         print(f"Druid is off; terminate supervisor {datasource_ref}: HTTP {response.status}")
+        return response.status in (200, 404)
 
     def _delete_draft_dataset(self, dataset_id, draft_dataset_id):
 

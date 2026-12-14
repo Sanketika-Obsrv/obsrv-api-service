@@ -12,7 +12,7 @@ The Druid datasource record is kept when Druid is switched off, so turning Druid
 
 ## Decision
 
-When publishing an event dataset with Druid off, the command service terminates the supervisor of each of its Druid datasources (rollups included) instead of submitting the spec. A 404 from Druid (no running supervisor) is not an error.
+When publishing an event dataset with Druid off, the command service terminates the supervisor of each of its Druid datasources (rollups included) instead of submitting the spec. A 404 from Druid (no running supervisor) is not an error. Any other status is handled like a failed submit: the step stops and the draft is kept, so the publish can be retried. An unreachable router raises, as the submit does. management-api-service's command treats the status the same way.
 
 If the setting is missing (older datasets), the spec is submitted as before.
 
