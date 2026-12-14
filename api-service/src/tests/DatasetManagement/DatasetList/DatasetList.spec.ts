@@ -22,26 +22,13 @@ chai.use(chaiHttp);
 
 const msgid = "4a7f14c3-d61e-4d4f-be78-181834eeff6d"
 
-// Stub the network-bound metrics/health enrichment calls made by enrichDatasetsWithMetrics
-// so tests resolve deterministically without hitting Druid/health-check services.
-const stubMetricsEnrichmentDeps = () => {
-    chai.spy.on(druidConnection, "executeNativeQuery", () => {
-        return Promise.resolve({ data: [] })
-    })
-    chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => {
-        return Promise.resolve({ data: [] })
-    })
-    chai.spy.on(DatasetHealthService, "getDatasetHealth", () => {
-        return Promise.resolve({ status: "Healthy", details: [] })
-    })
-}
-
 describe("DATASET LIST API", () => {
 
     beforeEach(() => {
         resetDatasetListMetricsCache();
         chai.spy.on(druidConnection, "executeNativeQuery", () => Promise.resolve({ data: [] }));
         chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => Promise.resolve({ data: [] }));
+        chai.spy.on(druidConnection, "executeSqlQuery", () => Promise.resolve({ data: [] }));
         chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve(TestInputsForDatasetList.HEALTHY_INFRA));
         chai.spy.on(healthService, "getFailedEventsCount", () => Promise.resolve(0));
         chai.spy.on(healthService, "getProcessingHealthForDatasets", (datasets: any[]) =>
@@ -54,7 +41,6 @@ describe("DATASET LIST API", () => {
     });
 
     it("Dataset list success: When no filters are provided", (done) => {
-        stubMetricsEnrichmentDeps();
         chai.spy.on(Dataset, "findAll", () => {
             return Promise.resolve([TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA])
         })
@@ -110,7 +96,6 @@ describe("DATASET LIST API", () => {
     });
 
     it("Dataset list success: When type filter provided in request payload", (done) => {
-        stubMetricsEnrichmentDeps();
         chai.spy.on(Dataset, "findAll", () => {
             return Promise.resolve([TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA])
         })
@@ -167,4 +152,44 @@ describe("DATASET LIST API", () => {
                 done();
             });
     });
-});
+
+    it("Dataset list success: Live dataset carries the health and metrics returned by the enrichment calls", (done) => {
+        const dayMs = 24 * 60 * 60 * 1000
+        chai.spy.restore(druidConnection, "executeNativeQuery")
+        chai.spy.on(druidConnection, "executeNativeQuery", (payload: any) => {
+            const start = new Date(_.get(payload, "intervals.intervals[0]", "").split("/")[0]).getTime()
+            const isYesterday = Date.now() - start > dayMs
+            return Promise.resolve({ data: [{ event: { ctx_dataset: "sb-telemetry", total_events_count: isYesterday ? 7 : 42 } }] })
+        })
+        chai.spy.restore(druidConnection, "executeSqlQuery")
+        chai.spy.on(druidConnection, "executeSqlQuery", () => Promise.resolve({ data: [{ datasource: "sb-telemetry.1_day", event_count: 99 }] }))
+        chai.spy.restore(druidConnection, "getDatasourceListWithSizeFromDruid")
+        chai.spy.on(druidConnection, "getDatasourceListWithSizeFromDruid", () => Promise.resolve({ data: [{ name: "sb-telemetry.1_day", properties: { segments: { replicatedSize: 2048 } } }] }))
+        chai.spy.restore(healthService, "getFailedEventsCount")
+        chai.spy.on(healthService, "getFailedEventsCount", () => Promise.resolve(3))
+        chai.spy.restore(healthService, "getInfraHealth")
+        chai.spy.on(healthService, "getInfraHealth", () => Promise.resolve({
+            status: "UnHealthy",
+            components: [{ type: "postgres", status: "Healthy" }, { type: "kafka", status: "UnHealthy" }, { type: "druid", status: "Healthy" }, { type: "flink", status: "Healthy" }]
+        }))
+        chai.spy.on(Dataset, "findAll", () => {
+            return Promise.resolve([{ ...TestInputsForDatasetList.VALID_LIVE_DATASET_SCHEMA, "datasources.datasource": "sb-telemetry", "datasources.datasource_ref": "sb-telemetry.1_day" }])
+        })
+        chai.spy.on(DatasetDraft, "findAll", () => {
+            return Promise.resolve([])
+        })
+        chai
+            .request(app)
+            .post("/v2/datasets/list")
+            .send(TestInputsForDatasetList.REQUEST_WITHOUT_FILTERS)
+            .end((err, res) => {
+                res.should.have.status(httpStatus.OK);
+                const live = res.body.result.data[0]
+                live.health.should.be.eq("UnHealthy")
+                live.unhealthy_components.should.deep.eq(["kafka"])
+                live.metrics.should.deep.eq({ total_events: 99, events_today: 42, events_yesterday: 7, failed_today: 3, storage_size_bytes: 2048 })
+                done();
+            });
+    });
+
+})
