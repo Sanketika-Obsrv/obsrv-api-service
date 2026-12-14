@@ -446,7 +446,7 @@ describe("DATASET READ API", () => {
             .end((err, res) => {
                 res.should.have.status(httpStatus.BAD_REQUEST);
                 res.body.params.status.should.be.eq("FAILED")
-                res.body.error.message.should.be.eq("Fields list length exceeds the allowed limit")
+                res.body.error.message.should.match(/^Fields list cannot exceed \d+ entries$/)
                 res.body.error.code.should.be.eq("DATASET_INVALID_FIELDS")
                 done();
             });

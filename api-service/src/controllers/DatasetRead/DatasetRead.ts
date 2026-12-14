@@ -31,7 +31,7 @@ const validateRequest = (req: Request) => {
     // The name check below rejects unknown fields but not a request repeating valid ones, which
     // readDataset/readDraftDataset would then iterate
     if (fieldValues.length > maxRequestedFields) {
-        throw obsrvError(dataset_id, "DATASET_INVALID_FIELDS", "Fields list length exceeds the allowed limit", "BAD_REQUEST", 400);
+        throw obsrvError(dataset_id, "DATASET_INVALID_FIELDS", `Fields list cannot exceed ${maxRequestedFields} entries`, "BAD_REQUEST", 400);
     }
     const invalidFields = _.difference(fieldValues, [...allowedFields, ...configFields]);
     if (!_.isEmpty(invalidFields)) {
@@ -46,8 +46,7 @@ const datasetRead = async (req: Request, res: Response) => {
     const { dataset_id } = req.params;
     const { fields, mode } = req.query;
     const userID = (req as any)?.userID;
-    // slice gives readDataset/readDraftDataset a length bound that does not derive from user input
-    const attributes = !fields ? defaultFields : _.split(<string>fields, ",").slice(0, maxRequestedFields);
+    const attributes = !fields ? defaultFields : _.split(<string>fields, ",");
     const dataset = (mode == "edit") ? await readDraftDataset(dataset_id, attributes, userID) : await readDataset(dataset_id, attributes)
     if (!dataset) {
         throw obsrvError(dataset_id, "DATASET_NOT_FOUND", `Dataset with the given dataset_id:${dataset_id} not found`, "NOT_FOUND", 404);
