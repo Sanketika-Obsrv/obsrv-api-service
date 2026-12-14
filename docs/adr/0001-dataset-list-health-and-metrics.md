@@ -29,7 +29,7 @@ Limits of the value:
 ### Day counts and failures
 Defined as the consoles' per-card queries did, so the numbers do not change when the consoles read them from this API:
 - `events_today` / `events_yesterday`: events the router delivered successfully (`system-events` with `ctx_module=processing`, `ctx_pdata_pid=router`, no `error_code`), over Asia/Kolkata days, in one Druid query for all datasets.
-- `failed_today` (Live datasets only): the sum over the day of every pipeline stage's failure counters in Prometheus (dedup, validator, extractor failed and duplicate, transform, and router except for master datasets), one query per dataset at `dataset_list_prometheus_concurrency`.
+- `failed_today` (Live datasets only): the sum over the day of every pipeline stage's failure counters in Prometheus (dedup, validator, extractor failed and duplicate, transform, and router except for master datasets), one query per dataset at `dataset_list_prometheus_concurrency`. The counters are read with one name selector, so a counter with no series adds nothing; if Prometheus has no series at all for the dataset, the value is `null`.
 
 ### Unknown values are null
 A metric that could not be fetched (no datasource, query failed, deadline reached) is returned as `null`, not 0. The consoles show `—`.
@@ -45,7 +45,7 @@ Shared lookups (infra health, Druid datasource sizes, volume row counts) are not
 - Caches are per pod.
 
 ### Per-page metrics
-`include_metrics: false` returns the list without health or metrics; `POST /v2/datasets/list/metrics` returns them for up to `dataset_list_max_metrics_ids` dataset ids, so the consoles load metrics for the visible page only. The consoles send at most 20 ids per request, so `dataset_list_max_metrics_ids` must not be set below 20.
+`include_metrics: false` returns the list without health or metrics; `POST /v2/datasets/list/metrics` returns them for up to `dataset_list_max_metrics_ids` dataset ids, so the consoles load metrics for the visible page only. The consoles send at most 20 ids per request, so `dataset_list_max_metrics_ids` has a minimum of 20 (a lower value falls back to the default).
 
 ## Consequences
 - Health and metrics enrichment is bounded by the deadline plus at most a second, whatever the state of Druid, Prometheus or Kafka. The Postgres reads that list the datasets run before it and are bounded by the pool's acquire timeout (`postgres_pool_acquire_ms`, 30 s); the pool is small by default (`postgres_pool_max` 2) and also serves the infra Postgres check and the thresholds lookup, so under many concurrent page loads raise `postgres_pool_max`.

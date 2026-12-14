@@ -84,11 +84,13 @@ const failedEventCounters = (isMasterDataset: boolean) => _.compact([
 
 export const getFailedEventsCount = async (datasetId: string, isMasterDataset: boolean, time: number, signal?: AbortSignal): Promise<number | null> => {
   const metricId = getDatasetIdForMetrics(datasetId)
-  const query = _.map(failedEventCounters(isMasterDataset), (counter) =>
-    `sum(sum_over_time(flink_taskmanager_job_task_operator_${counter.replace("DATASETID", metricId)}[1d]))`).join(" + ")
+  // One selector over all counters, so a counter with no series adds nothing instead of emptying the whole sum.
+  const names = _.map(failedEventCounters(isMasterDataset), (counter) => `flink_taskmanager_job_task_operator_${counter.replace("DATASETID", metricId)}`).join("|")
+  const query = `sum(sum_over_time({__name__=~"${names}"}[1d]))`
   try {
     const { data } = await prometheusInstance.get("/api/v1/query", { params: { query, time }, timeout: healthCheckTimeout(), signal })
-    return _.toNumber(_.last(_.get(data, "data.result[0].value", [0]))) || 0
+    const value = _.get(data, "data.result[0].value")
+    return value ? (_.toNumber(_.last(value)) || 0) : null
   } catch (error) {
     if (!signal?.aborted) logger.warn({ message: `Failed to read failed event counts for ${datasetId}`, error })
     return null

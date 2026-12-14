@@ -1170,7 +1170,7 @@ paths:
                         total_events: null
                         events_today: 0
                         events_yesterday: 0
-                        failed_today: 0
+                        failed_today: null
                         storage_size_bytes: null
                   count: 2
         '400':

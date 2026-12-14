@@ -11,7 +11,7 @@ import { config } from "../../configs/Config";
 import { enrichDatasetsWithMetrics } from "./DatasetListMetrics";
 
 export const apiId = "api.datasets.list.metrics";
-const liveDatasetStatus = ["Live", "Retired", "Purged"];
+const metricsRowStatuses = ["Live", "Retired", "Purged"];
 const responseFields = ["dataset_id", "datasource_ref", "health", "unhealthy_components", "metrics"];
 
 const datasetListPageMetrics = async (req: Request, res: Response) => {
@@ -25,7 +25,7 @@ const datasetListPageMetrics = async (req: Request, res: Response) => {
         throw obsrvError("", "DATASET_LIST_METRICS_INPUT_INVALID", `A maximum of ${maxIds} dataset_ids can be requested at a time`, "BAD_REQUEST", 400);
     }
 
-    const datasets = await datasetService.getLiveDatasets({ dataset_id: datasetIds, status: liveDatasetStatus }, ["dataset_id", "type", "status"]);
+    const datasets = await datasetService.getLiveDatasets({ dataset_id: datasetIds, status: metricsRowStatuses }, ["dataset_id", "type", "status"]);
     const enriched = await enrichDatasetsWithMetrics(datasets);
     const data = _.map(enriched, (dataset) => _.pick(dataset, responseFields));
     logger.info({ resmsgid: _.get(res, "resmsgid"), message: `Dataset list metrics returned for ${data.length} of ${datasetIds.length} requested datasets` });

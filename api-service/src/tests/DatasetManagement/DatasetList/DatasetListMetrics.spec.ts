@@ -531,19 +531,27 @@ describe("FAILED EVENTS COUNT", () => {
 
         expect(eventCount).to.equal(12);
         expect(masterCount).to.equal(12);
-        expect(queries[0].split(" + ")).to.have.length(6);
-        expect(queries[0]).to.contain("flink_taskmanager_job_task_operator_PipelinePreprocessorJob_my_data_set_validator_failed_count[1d]");
-        expect(queries[0]).to.contain("DruidRouterJob_my_data_set_failed_event_count");
-        expect(queries[1].split(" + ")).to.have.length(5);
+        const counterNames = (query: string) => query.match(/__name__=~"([^"]+)"/)?.[1].split("|") || [];
+        expect(queries[0]).to.match(/^sum\(sum_over_time\(\{__name__=~"[^"]+"\}\[1d\]\)\)$/);
+        expect(counterNames(queries[0])).to.have.length(6);
+        expect(counterNames(queries[0])).to.include("flink_taskmanager_job_task_operator_PipelinePreprocessorJob_my_data_set_validator_failed_count");
+        expect(counterNames(queries[0])).to.include("flink_taskmanager_job_task_operator_DruidRouterJob_my_data_set_failed_event_count");
+        expect(counterNames(queries[1])).to.have.length(5);
         expect(queries[1]).to.not.contain("DruidRouterJob");
     });
 
-    it("returns 0 when Prometheus has no series and null when the query fails", async () => {
+    it("returns null, not 0, when Prometheus has no series for the dataset or the query fails", async () => {
         nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [] } });
         nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(500, {});
 
-        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(0);
         expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(null);
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(null);
+    });
+
+    it("returns 0 when the counters exist and sum to zero", async () => {
+        nock(config.query_api.prometheus.url).get("/api/v1/query").query(true).reply(200, { data: { result: [{ value: [1, "0"] }] } });
+
+        expect(await healthService.getFailedEventsCount("orders", false, 1)).to.equal(0);
     });
 });
 
@@ -630,6 +638,11 @@ describe("INT FROM ENV", () => {
     it("accepts 0 when the minimum is 0, so the cache TTL can be turned off", () => {
         expect(intFromEnv("0", 30000, 0)).to.equal(0);
         expect(intFromEnv("-1", 30000, 0)).to.equal(30000);
+    });
+
+    it("keeps dataset_list_max_metrics_ids at 20 or more, so the consoles' 20-id requests always fit", () => {
+        expect(intFromEnv("10", 50, 20)).to.equal(50);
+        expect(intFromEnv("20", 50, 20)).to.equal(20);
     });
 
     it("falls back to the default for values below the minimum", () => {
