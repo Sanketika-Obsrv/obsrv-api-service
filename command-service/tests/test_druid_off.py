@@ -14,6 +14,7 @@ class FakeConfig:
 class FakeDb:
     def __init__(self, records):
         self.records = records
+        self.deleted = []
 
     def execute_select_all(self, sql, params):
         return self.records
@@ -22,16 +23,17 @@ class FakeDb:
         return ["ds-draft"]
 
     def execute_delete(self, sql, params):
-        pass
+        self.deleted.append(params)
 
 
 class FakeHttp:
-    def __init__(self):
+    def __init__(self, terminate_status=200):
         self.calls = []
+        self.terminate_status = terminate_status
 
     def post(self, url, body=None, headers=None):
         self.calls.append(url)
-        return SimpleNamespace(status=200)
+        return SimpleNamespace(status=self.terminate_status if url.endswith("/terminate") else 200)
 
 
 def _record(olap_enabled):
@@ -40,20 +42,21 @@ def _record(olap_enabled):
             "ingestion_spec": {"type": "kafka"}, "dataset_config": config}
 
 
-def _run(record):
-    http = FakeHttp()
-    response = DruidCommand(FakeConfig(), FakeDb([record]), http)._submit_ingestion_task("orders")
-    return response, http.calls
+def _run(record, terminate_status=200):
+    http = FakeHttp(terminate_status)
+    db = FakeDb([record])
+    response = DruidCommand(FakeConfig(), db, http)._submit_ingestion_task("orders")
+    return response, http.calls, db.deleted
 
 
 def test_druid_on_submits_the_ingestion_spec():
-    response, calls = _run(_record(True))
+    response, calls, _ = _run(_record(True))
     assert response.status_code == 200
     assert calls == ["http://router:8888/druid/indexer/v1/supervisor"]
 
 
 def test_druid_off_terminates_the_supervisor_instead_of_submitting():
-    response, calls = _run(_record(False))
+    response, calls, _ = _run(_record(False))
     assert response.status_code == 200
     assert calls == ["http://router:8888/druid/indexer/v1/supervisor/orders_events/terminate"]
 
@@ -61,10 +64,21 @@ def test_druid_off_terminates_the_supervisor_instead_of_submitting():
 def test_dataset_config_as_json_text_is_read():
     record = _record(False)
     record["dataset_config"] = '{"indexing_config": {"olap_store_enabled": false}}'
-    _, calls = _run(record)
+    _, calls, _ = _run(record)
     assert calls == ["http://router:8888/druid/indexer/v1/supervisor/orders_events/terminate"]
 
 
 def test_missing_setting_keeps_submitting_as_before():
-    _, calls = _run(_record(None))
+    _, calls, _ = _run(_record(None))
     assert calls == ["http://router:8888/druid/indexer/v1/supervisor"]
+
+
+def test_no_running_supervisor_404_is_fine():
+    _, _, deleted = _run(_record(False), terminate_status=404)
+    assert deleted
+
+
+def test_failed_terminate_is_treated_like_a_failed_submit():
+    _, calls, deleted = _run(_record(False), terminate_status=500)
+    assert calls == ["http://router:8888/druid/indexer/v1/supervisor/orders_events/terminate"]
+    assert deleted == []
