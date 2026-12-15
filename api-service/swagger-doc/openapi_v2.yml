@@ -1220,6 +1220,89 @@ paths:
                     error:
                       code: DATASET_NOT_FOUND
                       message: Dataset with the given dataset_id:class-attendance not found
+  /v2/datasets/list/metrics:
+    post:
+      tags:
+        - Dataset API's
+      summary: Dataset list metrics
+      description: >-
+        Returns health and metrics for the given datasets only, so a client can list datasets with
+        include_metrics set to false and load metrics for the visible page. Accepts up to
+        dataset_list_max_metrics_ids ids (default 50). Live datasets get health; Retired and Purged
+        datasets get metrics and a null health. A metric that could not be fetched is null. Unknown
+        dataset ids are skipped.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+            example:
+              id: api.datasets.list.metrics
+              ver: v2
+              ts: '2026-12-11T16:10:50+05:30'
+              params:
+                msgid: 4a7f14c3-d61e-4d4f-be78-181834eeff6d
+              request:
+                dataset_ids:
+                  - telemetry-summary
+                  - old-orders
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+              example:
+                id: api.datasets.list.metrics
+                ver: v2
+                ts: '2026-12-11T16:10:51+05:30'
+                params:
+                  status: SUCCESS
+                  msgid: 4a7f14c3-d61e-4d4f-be78-181834eeff6d
+                  resmsgid: 97efe04d-e981-493d-9ee7-a6dad6887d64
+                responseCode: OK
+                result:
+                  data:
+                    - dataset_id: telemetry-summary
+                      datasource_ref: telemetry-summary.1_day
+                      health: Healthy
+                      unhealthy_components: []
+                      metrics:
+                        total_events: 120345
+                        events_today: 812
+                        events_yesterday: 1904
+                        failed_today: 0
+                        storage_size_bytes: 52428800
+                    - dataset_id: old-orders
+                      datasource_ref: null
+                      health: null
+                      unhealthy_components: []
+                      metrics:
+                        total_events: null
+                        events_today: 0
+                        events_yesterday: 0
+                        failed_today: null
+                        storage_size_bytes: null
+                  count: 2
+        '400':
+          description: Invalid request, or more dataset_ids than dataset_list_max_metrics_ids
+          content:
+            application/json:
+              schema:
+                type: object
+              example:
+                id: api.datasets.list.metrics
+                ver: v2
+                ts: '2026-12-11T16:10:51+05:30'
+                params:
+                  status: FAILED
+                  msgid: 4a7f14c3-d61e-4d4f-be78-181834eeff6d
+                  resmsgid: 97efe04d-e981-493d-9ee7-a6dad6887d64
+                responseCode: BAD_REQUEST
+                error:
+                  code: DATASET_LIST_METRICS_INPUT_INVALID
+                  message: A maximum of 50 dataset_ids can be requested at a time
   /v2/datasets/list:
     post:
       tags:
@@ -1227,7 +1310,9 @@ paths:
       summary: List Datasets
       description: >-
         This API allows you to list all datasets. User can apply filters on
-        dataset status and type.
+        dataset status and type. Set request.include_metrics to false to list
+        datasets without health and metrics, and fetch those per page from
+        /v2/datasets/list/metrics.
       requestBody:
         content:
           application/json:
