@@ -33,6 +33,7 @@ import { OperationType, telemetryAuditStart, telemetryLogStart } from "../servic
 import telemetryActions from "../telemetry/telemetryActions";
 import checkRBAC from "../middlewares/RBAC_middleware";
 import connectorRegisterController from "../controllers/ConnectorRegister/ConnectorRegisterController";
+import connectorPackageController from "../controllers/ConnectorPackage/ConnectorPackageController";
 import dataMetrics from "../controllers/DataMetrics/DataMetricsController";
 import datasetMetrics from "../controllers/DatasetMetrics/DatasetMetricsController";
 import { dataAnalyzePII } from "../controllers/DataAnalyzePII/DataAnalyzePIIController";
@@ -68,6 +69,7 @@ router.post("/connectors/list", setDataToRequestObject("api.connectors.list"), o
 router.get("/connectors/read/:id", setDataToRequestObject("api.connectors.read"), onRequest({entity: Entity.Management }), telemetryAuditStart({action: telemetryActions.readConnectors, operationType: OperationType.GET}), checkRBAC.handler(), ConnectorsRead);
 router.post("/datasets/import", setDataToRequestObject("api.datasets.import"), onRequest({ entity: Entity.Management }), telemetryAuditStart({action: telemetryActions.importDataset, operationType: OperationType.CREATE}), checkRBAC.handler(), DatasetImport);
 router.post("/connector/register", setDataToRequestObject("api.connector.register"), onRequest({ entity: Entity.Management }), telemetryAuditStart({action: telemetryActions.registerConnector, operationType: OperationType.CREATE}),checkRBAC.handler(), connectorRegisterController);
+router.get("/connector/package/:file", setDataToRequestObject("api.connector.package"), connectorPackageController);
 router.post("/datasets/alias", setDataToRequestObject("api.datasets.alias"), onRequest({ entity: Entity.Management }),telemetryAuditStart({action: telemetryActions.datasetAlias, operationType: OperationType.CREATE}), checkRBAC.handler(), datasetAlias);
 router.post("/datasources/list", setDataToRequestObject("api.datasources.list"), onRequest({ entity: Entity.Management }),  telemetryAuditStart({action: telemetryActions.listDatasource, operationType: OperationType.CREATE}), checkRBAC.handler(), getDatasourceList);
 router.post("/data/analyze/pii", setDataToRequestObject("api.data.analyze.pii"), onRequest({ entity: Entity.Management }), telemetryAuditStart({action: telemetryActions.dataAnalyzePii, operationType: OperationType.CREATE}), checkRBAC.handler(), dataAnalyzePII);
