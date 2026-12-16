@@ -10,6 +10,7 @@ import { registerConnector } from "../../connections/commandServiceConnection";
 import { generatePreSignedUrl } from "../GenerateSignedURL/helper";
 import { obsrvError } from "../../types/ObsrvError";
 import { config } from "../../configs/Config";
+import { storeConnectorPackage } from "../ConnectorPackage/ConnectorPackageStore";
 
 export const apiId = "api.connector.register";
 export const code = "FAILED_TO_REGISTER_CONNECTOR";
@@ -23,12 +24,9 @@ const connectorRegisterController = async (req: Request, res: Response) => {
         const payload = {
             relative_path: uploadStreamResponse[0]
         }
-        logger.info({ apiId, resmsgid, message: `File uploaded to cloud provider successfully` })
-        const downloadUrls = await generatePreSignedUrl("read", [payload.relative_path], "connector")
-        const urlPayload = {
-            download_url: _.get(downloadUrls, [0, "preSignedUrl"]),
-            file_name: _.get(downloadUrls, [0, "fileName"])
-        }
+        const urlPayload = config.connector_package_store === "local"
+            ? localDownloadPayload(payload.relative_path)
+            : await cloudDownloadPayload(payload.relative_path)
         if (!urlPayload.download_url) {
             throw obsrvError("", "SIGNED_URL_NOT_FOUND", `Failed to generate signed url for path ${payload.relative_path}`, "BAD_REQUEST", 400)
         }
@@ -47,6 +45,23 @@ const connectorRegisterController = async (req: Request, res: Response) => {
         ResponseHandler.errorResponse(errorMessage, req, res);
     }
 };
+
+const localDownloadPayload = (fileName: string) => {
+    logger.info({ apiId, resmsgid, message: `File stored locally: ${fileName}` })
+    return {
+        download_url: `${config.dataset_api_internal_url}/v2/connector/package/${encodeURIComponent(fileName)}`,
+        file_name: fileName
+    }
+}
+
+const cloudDownloadPayload = async (relativePath: string) => {
+    logger.info({ apiId, resmsgid, message: `File uploaded to cloud provider successfully` })
+    const downloadUrls = await generatePreSignedUrl("read", [relativePath], "connector")
+    return {
+        download_url: _.get(downloadUrls, [0, "preSignedUrl"]),
+        file_name: _.get(downloadUrls, [0, "fileName"])
+    }
+}
 
 const uploadStream = async (req: Request) => {
     return new Promise((resolve, reject) => {
@@ -69,6 +84,17 @@ const uploadStream = async (req: Request) => {
             fileCount++;
             const processFile = async () => {
                 const fileName = info?.filename;
+                if (config.connector_package_store === "local") {
+                    try {
+                        const pass = new PassThrough();
+                        file.pipe(pass);
+                        relative_path.push(await storeConnectorPackage(fileName, await streamToBuffer(pass)));
+                    } catch (err) {
+                        logger.error({ apiId, err, resmsgid, message: "Failed to store the connector package", code: "FAILED_TO_UPLOAD" })
+                        reject({ code: "FAILED_TO_UPLOAD", message: "Failed to store the connector package", statusCode: 500, errCode: "INTERNAL_SERVER_ERROR" })
+                    }
+                    return;
+                }
                 try {
                     const preSignedUrl: any = await generatePreSignedUrl("write", [fileName], "connector")
                     const filePath = preSignedUrl[0]?.filePath

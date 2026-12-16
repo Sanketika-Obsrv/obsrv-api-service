@@ -22,6 +22,10 @@ const getCloudConfigs = () => {
 export const config = {
   "env": env,
   "api_port": process.env.api_port || 3000,
+  // "local": keep uploaded connector packages on disk and serve them to command-api (no cloud storage).
+  "connector_package_store": process.env.connector_package_store || "cloud",
+  "connector_package_dir": process.env.connector_package_dir || "/tmp/connector-packages",
+  "dataset_api_internal_url": process.env.dataset_api_internal_url || `http://localhost:${process.env.api_port || 3000}`,
   "body_parser_limit": process.env.body_parser_limit || "100mb",
   "version": process.env.obsrv_version || "1.6.0",
   "query_api": {
