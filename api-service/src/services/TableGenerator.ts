@@ -254,8 +254,9 @@ class TableGenerator extends BaseTableGenerator {
             required: false,
             type: null as any
         }));
-        // Element ids are allocated after the columns so adding a column does not
-        // renumber the elements of the ones before it.
+        // Element ids come after the column ids. Adding a column shifts them, which is
+        // harmless: these ids only build the schema the writer parses, and the writer
+        // matches an existing table's columns by name, not by id.
         _.forEach(columns, (column, index) => {
             column.type = this.getIcebergColumnType(business[index], nextId);
         });
