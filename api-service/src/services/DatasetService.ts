@@ -418,11 +418,19 @@ class DatasetService {
                 }
             }
             if (indexingConfig.lakehouse_enabled) {
-                const liveDataset = await this.getDataset(draftDataset.dataset_id, ["id", "api_version"], true);
-                if (liveDataset && liveDataset.api_version === "v2") {
-                    await this.updateHudiDataSource(draftDataset, transaction)
+                // Not defaulted in DatasetConfigDefault on purpose: the ReadyToPublish
+                // transition merges defaults over the draft and its customizer only
+                // preserves booleans, so a default here would overwrite the user's choice.
+                const lakehouseFormat = _.get(indexingConfig, "lakehouse_format", "hudi");
+                if (lakehouseFormat === "iceberg") {
+                    await this.upsertIcebergDataSource(draftDataset, transaction)
                 } else {
-                    await this.createHudiDataSource(draftDataset, transaction)
+                    const liveDataset = await this.getDataset(draftDataset.dataset_id, ["id", "api_version"], true);
+                    if (liveDataset && liveDataset.api_version === "v2") {
+                        await this.updateHudiDataSource(draftDataset, transaction)
+                    } else {
+                        await this.createHudiDataSource(draftDataset, transaction)
+                    }
                 }
             }
             if (_.isEmpty(liveDataset)) {
@@ -492,6 +500,18 @@ class DatasetService {
         else {
             ingestionSpec = tableGenerator.getHudiIngestionSpecForUpdate(draftDataset, liveDatasource?.ingestion_spec, allFields, draftDatasource?.datasource_ref);
         }
+        _.set(draftDatasource, "ingestion_spec", ingestionSpec)
+        _.set(draftDatasource, "created_by", created_by);
+        _.set(draftDatasource, "updated_by", updated_by);
+        await DatasourceDraft.upsert(draftDatasource, { transaction })
+    }
+
+    private upsertIcebergDataSource = async (draftDataset: Record<string, any>, transaction: Transaction) => {
+
+        const { created_by, updated_by } = draftDataset;
+        const allFields = await tableGenerator.getAllFieldsHudi(draftDataset, "datalake");
+        const draftDatasource = this.createDraftDatasource(draftDataset, "iceberg");
+        const ingestionSpec = tableGenerator.getIcebergIngestionSpec(draftDataset, allFields, draftDatasource.datasource_ref);
         _.set(draftDatasource, "ingestion_spec", ingestionSpec)
         _.set(draftDatasource, "created_by", created_by);
         _.set(draftDatasource, "updated_by", updated_by);

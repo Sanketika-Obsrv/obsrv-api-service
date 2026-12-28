@@ -69,5 +69,7 @@ export enum HealthStatus {
 }
 
 export enum DataSourceType {
-    druid = "druid"
+    druid = "druid",
+    datalake = "datalake",
+    iceberg = "iceberg"
 }

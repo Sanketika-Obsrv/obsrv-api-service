@@ -287,6 +287,16 @@
               "type": "boolean",
               "default": true
             },
+            "lakehouse_format": {
+              "type": "string",
+              "enum": ["hudi", "iceberg"],
+              "default": "hudi"
+            },
+            "lakehouse_write_mode": {
+              "type": "string",
+              "enum": ["append", "upsert"],
+              "default": "append"
+            },
             "cache_enabled": {
               "type": "boolean",
               "default": false

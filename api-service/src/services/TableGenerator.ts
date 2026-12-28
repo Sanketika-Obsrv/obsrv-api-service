@@ -212,6 +212,88 @@ class TableGenerator extends BaseTableGenerator {
         }
     }
 
+    getIcebergIngestionSpec = (dataset: Record<string, any>, allFields: Record<string, any>[], datasourceRef: string) => {
+
+        // The business key is the console's Primary Key, not dedup_config.dedup_key:
+        // the wizard writes keys_config.data_key and leaves dedup_key at its default,
+        // so trusting dedup_key makes the writer reject every record.
+        const businessKey = _.replace(_.get(dataset, "dataset_config.keys_config.data_key", ""), /\./g, "_");
+        const keyIsAField = _.some(allFields, (field) => field.name === businessKey);
+        const requested = _.get(dataset, "dataset_config.indexing_config.lakehouse_write_mode", "append");
+        // Upsert needs a key that exists; without one the table would reject rows.
+        const writeMode = requested === "upsert" && keyIsAField ? "upsert" : "append";
+        return {
+            table: _.replace(datasourceRef, /-/g, "_"),
+            write_mode: writeMode,
+            business_key: keyIsAField ? businessKey : "",
+            accept_updates: keyIsAField,
+            schema: {
+                type: "struct",
+                fields: this.getIcebergFields(allFields)
+            }
+        }
+    }
+
+    private getIcebergFields = (allFields: Record<string, any>[]): Record<string, any>[] => {
+
+        // The writer owns the envelope and bookkeeping columns -- obsrv_syncts,
+        // obsrv_sync_date, obsrv_business_key and the Kafka coordinates -- and
+        // rejects a schema that declares them. obsrv_meta.* is read off the
+        // envelope rather than stored, so drop both groups here.
+        const reserved = ["obsrv_syncts", "obsrv_sync_date", "obsrv_business_key",
+                          "obsrv_kafka_partition", "obsrv_kafka_offset"];
+        const business = _.reject(_.cloneDeep(allFields), (field) =>
+            _.startsWith(field.name, "obsrv_meta") || _.includes(reserved, field.name));
+
+        // Iceberg requires every id in the schema to be unique, nested element ids
+        // included, so both come from one counter rather than from the field name.
+        const nextId = (() => { let id = 0; return () => ++id })();
+        const columns = _.map(business, (field) => ({
+            id: nextId(),
+            name: field.name,
+            required: false,
+            type: null as any
+        }));
+        // Element ids are allocated after the columns so adding a column does not
+        // renumber the elements of the ones before it.
+        _.forEach(columns, (column, index) => {
+            column.type = this.getIcebergColumnType(business[index], nextId);
+        });
+        // Every business column is optional. A missing value then lands as null
+        // rather than rejecting the record, and a later column addition stays a
+        // compatible change. Obsrv validates required-ness upstream.
+        return columns;
+    }
+
+    private getIcebergColumnType = (field: Record<string, any>, nextId: () => number): any => {
+        if (field.data_type === "array") {
+            return { type: "list", "element-id": nextId(), element: "string", "element-required": false };
+        }
+        switch (field.arrival_format) {
+            case "text":
+                return "string";
+            case "boolean":
+                return "boolean";
+            case "integer":
+                return "int";
+            case "number":
+                switch (field.data_type) {
+                    case "integer": return "int";
+                    case "long":
+                    case "epoch": return "long";
+                    case "float": return "float";
+                    case "bigdecimal": return "double";
+                    default: return "double";
+                }
+            case "date":
+                return "date";
+            case "date-time":
+                return "timestamptz";
+            default:
+                return "string";
+        }
+    }
+
     getHudiIngestionSpecForUpdate = (dataset: Record<string, any>, existingHudiSpec: Record<string, any>, allFields: Record<string, any>[], datasourceRef: string) => {
 
         const newHudiSpec = this.getHudiIngestionSpecForCreate(dataset, allFields, datasourceRef)
